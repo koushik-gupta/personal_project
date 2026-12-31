@@ -1,11 +1,3 @@
-//! Standalone interactive preview of the GLIDE Floating Liquid-Glass UI.
-//! - Exact cute GLIDE manta glider logo (ported from ai/src/island/art.py)
-//! - Smooth bilinear optical liquid-glass lens (chromatic dispersion + Gaussian blur + saturate 165%)
-//! - Identical glass material, glider position & typography across Float / Compact / Detail
-//! - Built-in "Shot" toggle: freezes the current refracted glass frame & disables WDA_EXCLUDEFROMCAPTURE
-//!   so Windows Snipping Tool / PrintScreen can screenshot it cleanly.
-//! - Preview states via keyboard 1-7 (1=Ready, 2=Listening, 3=Thinking, 4=Acting, 5=Speaking, 6=Confirm, 7=Error).
-
 use fontdue::{Font, FontSettings};
 use std::f32::consts::PI;
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SWP_NOACTIVATE,
     SW_SHOW, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetCursorPos, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_KILLFOCUS,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -51,14 +43,9 @@ const PAD_X: f32 = 18.0;
 const PAD_TOP: f32 = 12.0;
 const PAD_BOT: f32 = 22.0;
 
-const FLOAT_W: f32 = 148.0;
-const FLOAT_H: f32 = 86.0;
-const COMPACT_W: f32 = 380.0;
-const COMPACT_H: f32 = 52.0;
-const DETAIL_W: f32 = 440.0;
-const DETAIL_H: f32 = 166.0;
-const CONFIRM_EXTRA_H: f32 = 42.0;
-
+const WIDTH: f32 = 428.0;
+const HEADER: f32 = 68.0;
+const FULL: f32 = 284.0;
 const TIMER_ANIM_ID: usize = 1;
 
 static FONT_REG: OnceLock<Font> = OnceLock::new();
@@ -67,21 +54,20 @@ static STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
 
 fn font_reg() -> &'static Font {
     FONT_REG.get_or_init(|| {
-        let bytes = include_bytes!("../../engine/assets/fonts/Inter-Regular.ttf");
+        let bytes = include_bytes!("../fonts/Inter-Regular.ttf");
         Font::from_bytes(bytes.as_slice(), FontSettings::default()).expect("Inter-Regular.ttf")
     })
 }
 
 fn font_bold() -> &'static Font {
     FONT_BOLD.get_or_init(|| {
-        let bytes = include_bytes!("../../engine/assets/fonts/Inter-SemiBold.ttf");
+        let bytes = include_bytes!("../fonts/Inter-SemiBold.ttf");
         Font::from_bytes(bytes.as_slice(), FontSettings::default()).expect("Inter-SemiBold.ttf")
     })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
-    Float,
     Compact,
     Detail,
 }
@@ -134,17 +120,6 @@ impl Phase {
         }
     }
 
-    fn detail(self) -> &'static str {
-        match self {
-            Phase::Idle => "Hold Alt+Shift+Space to speak",
-            Phase::Listening => "\"Open MS Paint and draw a house...\"",
-            Phase::Thinking => "Planning next step · Gemini Helium",
-            Phase::Acting => "Drawing strokes in MS Paint",
-            Phase::Speaking => "Checkmate! Played Qe7# against Grook.",
-            Phase::Confirm => "Send WhatsApp message to Siam?",
-            Phase::Error => "UIA timeout — retrying via screenshot",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +139,7 @@ impl Rect {
 #[derive(Default)]
 struct HitAreas {
     cycle_mode: Option<Rect>,
-    float_btn: Option<Rect>,
+    edge_btn: Option<Rect>,
     shot_btn: Option<Rect>,
     stop_btn: Option<Rect>,
     head_chip: Option<Rect>,
@@ -181,7 +156,8 @@ struct LensCache {
     r_key: i32,
     field: Vec<(f32, f32)>,
     last_frame: Vec<u8>,
-    last_region: (i32, i32, i32, i32),
+    target: Vec<u8>,
+    previous: Vec<u8>,
     last_sample: Option<Instant>,
 }
 
@@ -193,7 +169,8 @@ impl LensCache {
             r_key: 0,
             field: Vec::new(),
             last_frame: Vec::new(),
-            last_region: (0, 0, 0, 0),
+            target: Vec::new(),
+            previous: Vec::new(),
             last_sample: None,
         }
     }
@@ -389,11 +366,16 @@ struct UiState {
     free_mouse: bool,
     mic_held: bool,
     shot_mode: bool, // When true: freezes current lens frame and allows Windows screenshots!
-    status_toast: String,
+    bottom: bool,
+    height: f32,
+    tick: Instant,
+    since: Instant,
+    shot_started: Instant,
+    notice: &'static str,
+    held_key: bool,
+    animation: [f32; 4],
     start: Instant,
     scale: f32,
-    hover_x: f32,
-    hover_y: f32,
     hits: HitAreas,
     lens: LensCache,
 }
@@ -408,25 +390,34 @@ impl UiState {
             free_mouse: true,
             mic_held: false,
             shot_mode: false,
-            status_toast: "Free mouse ON".to_string(),
+            bottom: false,
+            height: HEADER,
+            tick: Instant::now(),
+            since: Instant::now(),
+            shot_started: Instant::now(),
+            notice: "",
+            held_key: false,
+            animation: [0.,1.,1.,0.],
             start: Instant::now(),
             scale,
-            hover_x: -1.0,
-            hover_y: -1.0,
             hits: HitAreas::default(),
             lens: LensCache::new(),
         }
     }
 
-    fn logical_size(&self) -> (f32, f32) {
-        match self.mode {
-            ViewMode::Float => (FLOAT_W, FLOAT_H),
-            ViewMode::Compact => (COMPACT_W, COMPACT_H),
-            ViewMode::Detail => {
-                let extra = if self.phase == Phase::Confirm { CONFIRM_EXTRA_H } else { 0.0 };
-                (DETAIL_W, DETAIL_H + extra)
-            }
+    fn enter(&mut self, phase: Phase, notice: &'static str) {
+        self.since = Instant::now();
+        self.phase = phase;
+        self.mic_held = phase == Phase::Listening;
+        self.held_key = false;
+        self.notice = notice;
+        if matches!(phase, Phase::Confirm | Phase::Error) {
+            self.mode = ViewMode::Detail;
         }
+    }
+
+    fn expand(&mut self) {
+        self.mode = if self.mode == ViewMode::Compact { ViewMode::Detail } else { ViewMode::Compact };
     }
 }
 
@@ -548,7 +539,7 @@ fn text_width(font: &Font, text: &str, size: f32) -> f32 {
 fn draw_cute_glider(pix: &mut Pixmap, x: f32, y: f32, width: f32, t: f32, phase: &str, level: f32, docked: f32) {
     let sc = width / 144.0;
     let bob = width * 0.025 * (2.0 * t).sin();
-    let thinking = if phase == "thinking" { 1.0 - docked } else { 0.0 };
+    let thinking = if phase == "thinking" { 1.0 } else { 0.0 };
     let angle_deg = (1.0 - thinking) * 2.8 * (1.4 * t).sin() + thinking * 8.0 * (3.0 * t).sin();
     let lift = 6.0 * (t * 2.0).sin() + level * 12.0;
 
@@ -638,7 +629,9 @@ fn draw_cute_glider(pix: &mut Pixmap, x: f32, y: f32, width: f32, t: f32, phase:
         "error" => EYE_ERR,
         _ => EYE_DARK,
     };
-    let eye_h = (13.0 + 2.0 * docked) * blink;
+    let eye_h = match phase {
+        "listening" => 18.0, "proposal" => 19.0, "error" => 8.0, _ => 15.0,
+    } * blink;
     let eye_w = 7.5 + 1.5 * docked;
     for sign in [-1.0f32, 1.0] {
         if let Some(ep) = rounded_rect_path(sign * 12.0 + gaze - eye_w * 0.5, 3.0 - eye_h * 0.5, eye_w, eye_h, eye_w * 0.5) {
@@ -654,7 +647,7 @@ fn draw_waveform(pix: &mut Pixmap, x: f32, cy: f32, t: f32, intensity: f32, phas
     for i in 0..11 {
         let fi = i as f32;
         let beat = (0.55 + 0.45 * (6.0 * t + fi * 1.96).sin()) * ((fi + 1.0) * PI / 12.0).sin();
-        let power = if phase == "speaking" { 0.9 } else { intensity };
+        let power = intensity;
         let mut h = 3.0 + (9.0 + 21.0 * power) * beat;
         if phase == "thinking" {
             h = 3.0 + 14.0 * (t * 5.0 - fi * 0.57).sin().max(0.0).powi(4);
@@ -672,7 +665,7 @@ fn draw_waveform(pix: &mut Pixmap, x: f32, cy: f32, t: f32, intensity: f32, phas
 }
 
 /// Smooth alpha-blended bilinear liquid-glass shell (NO hard PNG-cutout edges!).
-fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option<(&[u8], usize, usize)>, s: f32) {
+fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option<(&[u8], usize, usize)>, s: f32, bottom: bool) {
     // 1. Soft outer cast shadow (drawn cleanly first)
     for n in (1..=12).rev() {
         let nf = n as f32 * s * 1.15;
@@ -706,7 +699,7 @@ fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option
         let data = pix.pixels_mut();
 
         for py in y0.max(0)..y1.min(ph) {
-            let fy = ((py as f32 + 0.5 - rect.y) / rect.h * (lh as f32 - 1.0)).clamp(0.0, (lh - 1) as f32);
+            let fy = ((py as f32 + 0.5 - rect.y + if bottom { FULL*s-rect.h } else { 0. }) / (FULL*s) * (lh as f32 - 1.0)).clamp(0.0, (lh - 1) as f32);
             let sy0 = fy.floor() as usize;
             let sy1 = (sy0 + 1).min(lh - 1);
             let ty = fy - sy0 as f32;
@@ -736,7 +729,12 @@ fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option
                 for c in 0..3 {
                     let top = rgb[p00 + c] as f32 + (rgb[p10 + c] as f32 - rgb[p00 + c] as f32) * tx;
                     let bot = rgb[p01 + c] as f32 + (rgb[p11 + c] as f32 - rgb[p01 + c] as f32) * tx;
-                    srgb[c] = top + (bot - top) * ty;
+                    let sample = top + (bot - top) * ty;
+                    let v = (py as f32 - rect.y) / rect.h;
+                    let u = (px as f32 - rect.x) / rect.w;
+                    let gleam = 42.0 * (1.0-v).powi(4) * (1.0-u)
+                        + 31.0 * v.powi(5) * u + 52.0 * (1.0 + dist / (6.0*s)).max(0.0).powi(2);
+                    srgb[c] = (sample + gleam).min(255.0);
                 }
 
                 // Proper Porter-Duff SrcOver onto the existing soft shadow pixel!
@@ -762,8 +760,7 @@ fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option
             cnt += 1.0;
         }
         let avg = sum / cnt.max(1.0);
-        // Dark desktop -> airy 82 alpha; bright white page -> clean readable 142 alpha
-        (82.0 + (avg / 255.0) * 60.0).clamp(82.0, 148.0) as u8
+        (132.0 + 60.0 * avg / 255.0) as u8
     } else {
         195
     };
@@ -791,216 +788,190 @@ fn draw_liquid_shell(pix: &mut Pixmap, rect: Rect, radius: f32, lens_rgb: Option
     draw_line(pix, rect.x + rect.w - radius, rect.y + rect.h - 0.5 * s, rect.x + rect.w - radius - len * 0.7, rect.y + rect.h - 0.5 * s, gw, glint);
 }
 
-fn draw_chip(pix: &mut Pixmap, rect: Rect, label: &str, on: bool, hovered: bool, s: f32) {
-    let bg = if on {
-        (LIVE.0, LIVE.1, LIVE.2, if hovered { 72 } else { 44 })
-    } else {
-        (255, 255, 255, if hovered { 34 } else { 16 })
-    };
-    let border = if on {
-        (LIVE.0, LIVE.1, LIVE.2, 165)
-    } else {
-        (255, 255, 255, if hovered { 88 } else { 40 })
-    };
-    let r = rect.h * 0.5;
-    fill_round(pix, rect, r, bg);
-    stroke_round(pix, rect, r, 1.0 * s, border);
+type Color = (u8,u8,u8,u8);
+const WHITE: Color = (INK.0, INK.1, INK.2, 255);
+const MIST: Color = (MUTED.0, MUTED.1, MUTED.2, 206);
+const MINT: Color = (LIVE.0, LIVE.1, LIVE.2, 255);
+const DARK: Color = (9, 28, 29, 255);
 
-    let dot_r = 2.8 * s;
-    fill_round(
-        pix,
-        Rect { x: rect.x + 10.0 * s, y: rect.y + rect.h * 0.5 - dot_r, w: dot_r * 2.0, h: dot_r * 2.0 },
-        dot_r,
-        if on { (LIVE.0, LIVE.1, LIVE.2, 255) } else { (MUTED.0, MUTED.1, MUTED.2, 95) },
-    );
-    let fs = 11.0 * s;
-    draw_text(
-        pix,
-        font_bold(),
-        label,
-        rect.x + 21.0 * s,
-        rect.y + rect.h * 0.5 + fs * 0.35,
-        fs,
-        if on { (INK.0, INK.1, INK.2, 250) } else { (MUTED.0, MUTED.1, MUTED.2, 195) },
-    );
+fn stream(line: &str, elapsed: f32) -> String {
+    line.chars().take(1 + (elapsed * 21.) as usize).collect()
 }
 
 unsafe fn render_frame(hwnd: HWND, st: &mut UiState) -> (Pixmap, i32, i32) {
+    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+    if dpi > 0 { st.scale = dpi as f32 / 96.; }
     let s = st.scale;
+    let dt = st.tick.elapsed().as_secs_f32().min(0.05);
+    st.tick = Instant::now();
     let t = st.start.elapsed().as_secs_f32();
-    let (lw, lh) = st.logical_size();
-    let cw = ((lw + PAD_X * 2.0) * s).ceil() as i32;
-    let ch = ((lh + PAD_TOP + PAD_BOT) * s).ceil() as i32;
-
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let win_x = (screen_w - cw) / 2;
-    let win_y = 10;
-
-    let mut pix = Pixmap::new(cw as u32, ch as u32).expect("pixmap");
-    st.hits = HitAreas::default();
-
-    // --- Mode 1: Cute floating GLIDE manta glider only ---
-    if st.mode == ViewMode::Float {
-        let level = if matches!(st.phase, Phase::Listening | Phase::Speaking) || st.mic_held {
-            0.55 + 0.35 * (t * 6.0).sin().abs()
-        } else {
-            0.0
-        };
-        let cx = cw as f32 * 0.5;
-        let cy = ch as f32 * 0.5 - 4.0 * s;
-        draw_cute_glider(&mut pix, cx, cy, 98.0 * s, t, st.phase.art_phase(), level, 1.0);
-        let dot_a = if matches!(st.phase, Phase::Listening | Phase::Speaking) { 245 } else { 185 };
-        for i in -2i32..=2 {
-            let wave = 0.5 + 0.5 * (10.0 * t - i as f32 * 1.1).sin();
-            let h = (2.2 + (1.0 - (i.abs() as f32) / 3.5) * 4.5 * wave) * s;
-            let dx = cx + i as f32 * 5.0 * s;
-            let dy = ch as f32 - 14.0 * s;
-            fill_round(&mut pix, Rect { x: dx - 1.3 * s, y: dy - h * 0.5, w: 2.6 * s, h }, 1.3 * s, (LIVE.0, LIVE.1, LIVE.2, dot_a));
-        }
-        st.hits.cycle_mode = Some(Rect { x: 0.0, y: 0.0, w: cw as f32, h: ch as f32 });
-        return (pix, win_x, win_y);
+    let age = st.since.elapsed().as_secs_f32();
+    let target = if st.mode == ViewMode::Detail { FULL } else { HEADER };
+    st.height += (target - st.height) * (1. - (-19.*dt).exp());
+    if (st.height-target).abs() < 0.4 { st.height = target; }
+    let h = st.height;
+    let width = ((WIDTH + PAD_X*2.)*s).ceil() as i32;
+    let height = ((h + PAD_TOP + PAD_BOT)*s).ceil() as i32;
+    let mut work = windows::Win32::Foundation::RECT::default();
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(std::ptr::addr_of_mut!(work).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {
+        work.right = GetSystemMetrics(SM_CXSCREEN);
+        work.bottom = GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN);
+    }
+    let x = (work.left+work.right-width)/2;
+    let y = if st.bottom { work.bottom-height } else { work.top+(10.*s) as i32 };
+    if st.shot_mode && st.shot_started.elapsed().as_secs() >= 45 {
+        set_shot_mode(hwnd, st, false);
     }
 
-    // --- Modes 2 & 3: Identical cohesive Liquid-Glass pill ---
-    let pill = Rect { x: PAD_X * s, y: PAD_TOP * s, w: lw * s, h: lh * s };
-    let radius = (26.0 * s).min(pill.h * 0.5);
-
-    // Freeze live sampling in Shot mode so screenshots show the exact glass frame!
-    if !st.shot_mode {
-        let region = (
-            win_x + pill.x.round() as i32,
-            win_y + pill.y.round() as i32,
-            pill.w.round() as i32,
-            pill.h.round() as i32,
-        );
-        let need_resample = st.lens.last_region != region
-            || st.lens.last_sample.is_none_or(|ts| ts.elapsed().as_millis() >= 25);
-        if need_resample {
-            let lw_i = (lw.round() as i32).max(8);
-            let lh_i = (lh.round() as i32).max(8);
-            if let Some(bgra) = sample_desktop_bgra(hwnd, region.0, region.1, region.2, region.3) {
-                let mut small = vec![0u8; (lw_i * lh_i * 4) as usize];
-                let rw = region.2 as usize;
-                let rh = region.3 as usize;
-                for y in 0..lh_i as usize {
-                    let sy = (y * rh / lh_i as usize).min(rh - 1);
-                    for x in 0..lw_i as usize {
-                        let sx = (x * rw / lw_i as usize).min(rw - 1);
-                        let src = (sy * rw + sx) * 4;
-                        let dst = (y * lw_i as usize + x) * 4;
-                        small[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
-                    }
+    // Keep optical coordinates anchored to the desktop as the glass opens.
+    let left = x + (PAD_X*s).round() as i32;
+    let top = y + (PAD_TOP*s).round() as i32 - if st.bottom { ((FULL-h)*s).round() as i32 } else { 0 };
+    let w = (WIDTH*s).round() as i32;
+    let full = (FULL*s).round() as i32;
+    let lens = &mut st.lens;
+    if !st.shot_mode && lens.last_sample.map_or(true, |i| i.elapsed().as_millis() >= 48) {
+        lens.last_sample = Some(Instant::now());
+        if let Some(raw) = sample_desktop_bgra(hwnd,left,top,w,full) {
+            let (lw,lh) = (WIDTH as usize / 2,FULL as usize / 2);
+            let mut small = Vec::with_capacity(lw*lh*4);
+            for j in 0..lh {
+                for i in 0..lw {
+                    let p = (((2*j+1)*full as usize/(2*lh))*w as usize + (2*i+1)*w as usize/(2*lw))*4;
+                    small.extend_from_slice(&raw[p..p+4]);
                 }
-                let frame = render_liquid_glass(&small, lw_i as usize, lh_i as usize, radius / s, &mut st.lens);
-                // Smooth exponential cross-fade so window switches & scrolls glide instead of popping!
-                if st.lens.last_region == region && st.lens.last_frame.len() == frame.len() {
-                    for (dst, src) in st.lens.last_frame.iter_mut().zip(frame.iter()) {
-                        let d = *dst as f32;
-                        let n = *src as f32;
-                        *dst = (d + (n - d) * 0.32).round().clamp(0.0, 255.0) as u8;
-                    }
-                } else {
-                    st.lens.last_frame = frame;
-                }
-                st.lens.last_region = region;
-                st.lens.last_sample = Some(Instant::now());
+            }
+            if small != lens.previous {
+                let processed = render_liquid_glass(&small,lw,lh,16.,lens);
+                lens.target = processed;
+                lens.previous = small;
+                if lens.last_frame.is_empty() { lens.last_frame.clone_from(&lens.target); }
             }
         }
     }
-
-    let lens_view = if !st.lens.last_frame.is_empty() && st.lens.w > 0 && st.lens.h > 0 {
-        Some((st.lens.last_frame.as_slice(), st.lens.w, st.lens.h))
-    } else {
-        None
+    let mix = 1. - (-15.*dt).exp();
+    for (a,b) in lens.last_frame.iter_mut().zip(&lens.target) {
+        let gap = *b as f32 - *a as f32;
+        *a = (*a as f32 + gap.signum() * (gap.abs()*mix).ceil()) as u8;
+    }
+    let glass = (!lens.last_frame.is_empty()).then_some((lens.last_frame.as_slice(),lens.w,lens.h));
+    let mut canvas = Pixmap::new(width as u32,height as u32).unwrap();
+    let p = &mut canvas;
+    let xx = |u:f32| (PAD_X+u)*s;
+    let yy = |v:f32| (PAD_TOP+v)*s;
+    let rect = |u,v,w:f32,h:f32| Rect { x:xx(u),y:yy(v),w:w*s,h:h*s };
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let (mx,my) = ((cursor.x-x) as f32,(cursor.y-y) as f32);
+    let over = |r:Rect| r.contains(mx,my);
+    let label = |p:&mut Pixmap,txt:&str,u,v,size:f32,bold:bool,c| {
+        draw_text(p,if bold {font_bold()} else {font_reg()},txt,xx(u),yy(v),size*s,c);
     };
+    let center = |p:&mut Pixmap,txt:&str,u:f32,v,size:f32,c| {
+        label(p,txt,u-text_width(font_bold(),txt,size*s)/(2.*s),v,size,true,c);
+    };
+    let line = |p:&mut Pixmap,u,v,a,b,width:f32,c| draw_line(p,xx(u),yy(v),xx(a),yy(b),width*s,c);
+    let phase = st.phase;
+    let accent = match phase {
+        Phase::Error => (255,178,164,255),
+        Phase::Confirm => (255,223,167,255),
+        _ => MINT,
+    };
+    let level = if matches!(phase,Phase::Listening|Phase::Speaking) {
+        (0.56 + 0.28*(age*8.).sin()+0.16*(age*17.).cos()).clamp(0.,1.)
+    } else { 0. };
+    draw_liquid_shell(p,rect(0.,0.,WIDTH,h),34.*s,glass,s,st.bottom);
+    let mut hits = HitAreas::default();
+    hits.cycle_mode = Some(rect(0.,0.,WIDTH,HEADER));
+    draw_cute_glider(p,xx(43.),yy(34.),54.*s,t,phase.art_phase(),level,0.85);
+    label(p,"GLIDE",82.,29.,14.,true,WHITE);
+    fill_round(p,rect(136.,21.,6.,6.),3.*s,accent);
+    label(p,phase.label(),149.,29.,13.,true,accent);
+    let subtitle = match phase {
+        Phase::Idle if age < 2. && !st.notice.is_empty() => st.notice.to_string(),
+        Phase::Idle => "Hold Alt+Shift+Space to talk".into(),
+        Phase::Listening => stream("Draft a note to Maya…",age),
+        Phase::Thinking => format!("Reviewing notes  ·  {}:{:02}",age as u64/60,age as u64%60),
+        Phase::Acting => "Composing a draft  ·  Mail".into(),
+        Phase::Speaking => "Reading your draft".into(),
+        Phase::Confirm => "Send email to Maya Chen?".into(),
+        Phase::Error => "Connection interrupted".into(),
+    };
+    let subtitle = if over(rect(324.,16.,36.,36.)) {"Stop  ·  Esc"} else {subtitle.as_str()};
+    label(p,subtitle,82.,49.,12.,false,MIST);
+    draw_waveform(p,xx(259.),yy(34.),t,level,phase.art_phase(),s);
+    let stop = rect(324.,16.,36.,36.);
+    hits.stop_btn = Some(stop);
+    fill_round(p,stop,18.*s,(255,255,255,if over(stop){54}else{21}));
+    fill_round(p,rect(336.,28.,12.,12.),3.*s,WHITE);
+    let arrow = if st.mode == ViewMode::Compact { 3. } else { -3. };
+    if over(rect(371.,14.,40.,40.)) { fill_round(p,rect(371.,14.,40.,40.),20.*s,(255,255,255,24)); }
+    for dx in [-6.,6.] { line(p,391.+dx,34.-arrow,391.,34.+arrow,1.8,WHITE); }
 
-    draw_liquid_shell(&mut pix, pill, radius, lens_view, s);
-
-    // Same cute glider header across Compact AND Detail
-    let hdr_h = COMPACT_H * s;
-    let hdr_cy = pill.y + hdr_h * 0.5;
-    let level = if matches!(st.phase, Phase::Listening | Phase::Speaking) || st.mic_held { 0.65 } else { 0.0 };
-    draw_cute_glider(&mut pix, pill.x + 32.0 * s, hdr_cy, 44.0 * s, t, st.phase.art_phase(), level, 0.0);
-
-    draw_text(&mut pix, font_bold(), "GLIDE", pill.x + 62.0 * s, hdr_cy + 4.5 * s, 13.0 * s, (INK.0, INK.1, INK.2, 250));
-    draw_text(&mut pix, font_reg(), st.phase.label(), pill.x + 112.0 * s, hdr_cy + 4.2 * s, 12.0 * s, (MUTED.0, MUTED.1, MUTED.2, 220));
-
-    let stop_rect = Rect { x: pill.x + pill.w - 36.0 * s, y: hdr_cy - 11.0 * s, w: 22.0 * s, h: 22.0 * s };
-    let stop_hov = stop_rect.contains(st.hover_x, st.hover_y);
-    fill_round(&mut pix, stop_rect, 11.0 * s, if stop_hov { (242, 139, 130, 110) } else { (255, 255, 255, 24) });
-    fill_round(&mut pix, Rect { x: stop_rect.x + 7.5 * s, y: stop_rect.y + 7.5 * s, w: 7.0 * s, h: 7.0 * s }, 1.6 * s, (INK.0, INK.1, INK.2, 240));
-    st.hits.stop_btn = Some(stop_rect);
-
-    draw_waveform(&mut pix, stop_rect.x - 58.0 * s, hdr_cy, t, level, st.phase.art_phase(), s);
-
-    if st.mode == ViewMode::Detail {
-        let fb = Rect { x: stop_rect.x - 154.0 * s, y: hdr_cy - 10.0 * s, w: 44.0 * s, h: 20.0 * s };
-        fill_round(&mut pix, fb, 10.0 * s, (255, 255, 255, if fb.contains(st.hover_x, st.hover_y) { 46 } else { 18 }));
-        let fl = "Float";
-        draw_text(&mut pix, font_reg(), fl, fb.x + (fb.w - text_width(font_reg(), fl, 10.0 * s)) * 0.5, hdr_cy + 3.4 * s, 10.0 * s, (INK.0, INK.1, INK.2, 230));
-        st.hits.float_btn = Some(fb);
-
-        let sb = Rect { x: fb.x + fb.w + 6.0 * s, y: hdr_cy - 10.0 * s, w: 42.0 * s, h: 20.0 * s };
-        fill_round(&mut pix, sb, 10.0 * s, if st.shot_mode { (LIVE.0, LIVE.1, LIVE.2, 66) } else { (255, 255, 255, if sb.contains(st.hover_x, st.hover_y) { 46 } else { 18 }) });
-        let sl = if st.shot_mode { "Live" } else { "Shot" };
-        draw_text(&mut pix, font_reg(), sl, sb.x + (sb.w - text_width(font_reg(), sl, 10.0 * s)) * 0.5, hdr_cy + 3.4 * s, 10.0 * s, (INK.0, INK.1, INK.2, 230));
-        st.hits.shot_btn = Some(sb);
-    }
-
-    st.hits.cycle_mode = Some(Rect { x: pill.x, y: pill.y, w: pill.w - 170.0 * s, h: hdr_h });
-
-    // Clean, matching glass Detail body (no heavy opaque card or debug strip!)
-    if st.mode == ViewMode::Detail {
-        fill_round(&mut pix, Rect { x: pill.x + 18.0 * s, y: pill.y + hdr_h, w: pill.w - 36.0 * s, h: 1.0 * s }, 0.5, (255, 255, 255, 28));
-
-        let text_y = pill.y + hdr_h + 26.0 * s;
-        draw_text(&mut pix, font_bold(), st.phase.detail(), pill.x + 20.0 * s, text_y, 12.6 * s, (INK.0, INK.1, INK.2, 250));
-        draw_text(&mut pix, font_reg(), &st.status_toast, pill.x + 20.0 * s, text_y + 18.0 * s, 10.6 * s, (MUTED.0, MUTED.1, MUTED.2, 185));
-
-        let mut chips_y = pill.y + hdr_h + 58.0 * s;
-        if st.phase == Phase::Confirm {
-            let bw = (pill.w - 40.0 * s - 10.0 * s) * 0.5;
-            let bh = 30.0 * s;
-            let approve = Rect { x: pill.x + 20.0 * s, y: chips_y, w: bw, h: bh };
-            let deny = Rect { x: approve.x + bw + 10.0 * s, y: chips_y, w: bw, h: bh };
-            fill_round(&mut pix, approve, 10.0 * s, (LIVE.0, LIVE.1, LIVE.2, if approve.contains(st.hover_x, st.hover_y) { 80 } else { 48 }));
-            stroke_round(&mut pix, approve, 10.0 * s, 1.0 * s, (LIVE.0, LIVE.1, LIVE.2, 180));
-            let al = "Approve & Send";
-            draw_text(&mut pix, font_bold(), al, approve.x + (approve.w - text_width(font_bold(), al, 11.2 * s)) * 0.5, approve.y + approve.h * 0.5 + 4.0 * s, 11.2 * s, (INK.0, INK.1, INK.2, 250));
-            fill_round(&mut pix, deny, 10.0 * s, (242, 139, 130, if deny.contains(st.hover_x, st.hover_y) { 75 } else { 40 }));
-            stroke_round(&mut pix, deny, 10.0 * s, 1.0 * s, (242, 139, 130, 165));
-            let dl = "Keep as Draft";
-            draw_text(&mut pix, font_bold(), dl, deny.x + (deny.w - text_width(font_bold(), dl, 11.2 * s)) * 0.5, deny.y + deny.h * 0.5 + 4.0 * s, 11.2 * s, (INK.0, INK.1, INK.2, 250));
-            st.hits.approve_btn = Some(approve);
-            st.hits.deny_btn = Some(deny);
-            chips_y += bh + 12.0 * s;
+    // Reveal content on one transparent layer, clipped inside the animated shell.
+    if h > HEADER+1. {
+        let mut layer = Pixmap::new(width as u32,((h+PAD_TOP-10.)*s).ceil() as u32).unwrap();
+        let q = &mut layer;
+        let ready = h > FULL-4. && st.mode == ViewMode::Detail;
+        let rule = (255,255,255,35);
+        line(q,23.,68.,405.,68.,0.9,rule);
+        let (section,first,second) = match phase {
+            Phase::Idle => ("VOICE INPUT","What would you like to do?","Hold the shortcut or tap the mic below."),
+            Phase::Listening => ("LIVE TRANSCRIPT","Draft a note to Maya about moving","our design review to Friday afternoon."),
+            Phase::Thinking => ("PREPARING DRAFT","Checking the meeting details…","Matching the recipient and the new time."),
+            Phase::Acting => ("MAIL   /   CREATE DRAFT","Writing to Maya Chen","Design review  ·  Friday afternoon"),
+            Phase::Speaking => ("REPLY","I drafted a note asking Maya to move","the review to Friday. It hasn’t been sent."),
+            Phase::Confirm => ("SEND EMAIL   /   MAYA CHEN","Can we move our design review to Friday?",""),
+            Phase::Error => ("CONNECTION","I couldn’t reach the mail service.",""),
+        };
+        label(q,section,24.,94.,10.5,true,accent);
+        let live = matches!(phase,Phase::Listening|Phase::Speaking);
+        let one = if live {stream(first,age)} else {first.into()};
+        let two = if live && age*21. < first.chars().count() as f32 {String::new()}
+            else if live {stream(second,age-first.chars().count() as f32/21.)} else {second.into()};
+        label(q,&one,24.,120.,16.,true,WHITE);
+        label(q,&two,24.,143.,14.,false,MIST);
+        if matches!(phase,Phase::Confirm|Phase::Error) {
+            for (i,caption) in ["Keep as Draft",if phase==Phase::Error {"Retry"} else {"Approve send"}].iter().enumerate() {
+                let u = 24.+i as f32*194.;
+                let r = rect(u,133.,186.,33.);
+                let primary = i==1;
+                fill_round(q,r,16.5*s,if primary {if over(r){WHITE}else{MINT}}else{(255,255,255,if over(r){48}else{23})});
+                center(q,caption,u+93.,154.,12.,if primary {DARK}else{WHITE});
+                if ready { if primary { hits.approve_btn=Some(r); } else { hits.deny_btn=Some(r); } }
+            }
         }
-
-        let gap = 8.0 * s;
-        let ch_chip = 28.0 * s;
-        let cw_chip = (pill.w - 40.0 * s - gap * 3.0) / 4.0;
-        let head = Rect { x: pill.x + 20.0 * s, y: chips_y, w: cw_chip, h: ch_chip };
-        let finger = Rect { x: head.x + (cw_chip + gap), y: chips_y, w: cw_chip, h: ch_chip };
-        let mouse = Rect { x: head.x + (cw_chip + gap) * 2.0, y: chips_y, w: cw_chip, h: ch_chip };
-        let mic = Rect { x: head.x + (cw_chip + gap) * 3.0, y: chips_y, w: cw_chip, h: ch_chip };
-
-        draw_chip(&mut pix, head, "Head", st.head_on, head.contains(st.hover_x, st.hover_y), s);
-        draw_chip(&mut pix, finger, "Finger", st.finger_on, finger.contains(st.hover_x, st.hover_y), s);
-        draw_chip(&mut pix, mouse, "Mouse", st.free_mouse, mouse.contains(st.hover_x, st.hover_y), s);
-        draw_chip(&mut pix, mic, "Hold Mic", st.mic_held, mic.contains(st.hover_x, st.hover_y), s);
-        st.hits.head_chip = Some(head);
-        st.hits.finger_chip = Some(finger);
-        st.hits.mouse_chip = Some(mouse);
-        st.hits.mic_chip = Some(mic);
-
-        let hint = "Keys 1–7 preview states · Click Shot to allow screenshots";
-        let hw_t = text_width(font_reg(), hint, 9.5 * s);
-        draw_text(&mut pix, font_reg(), hint, pill.x + (pill.w - hw_t) * 0.5, chips_y + ch_chip + 16.0 * s, 9.5 * s, (MUTED.0, MUTED.1, MUTED.2, 135));
+        line(q,23.,178.,405.,178.,0.9,rule);
+        let states = [st.head_on,st.finger_on,st.free_mouse,st.mic_held];
+        for (i,name) in ["Head tracking","Finger tracking","Free mouse","Mic"].iter().enumerate() {
+            let u = 67.+98.*i as f32;
+            let r = rect(u-48.,182.,96.,62.);
+            let on = states[i];
+            let k = &mut st.animation[i];
+            *k += ((on as u8 as f32)-*k)*mix;
+            if over(r) { fill_round(q,r,15.*s,(255,255,255,13)); }
+            fill_round(q,rect(u-17.,193.,34.,19.),9.5*s,if on {MINT}else{(255,255,255,43)});
+            fill_round(q,rect(u-14.+15.* *k,196.,13.,13.),6.5*s,if on {DARK}else{WHITE});
+            center(q,name,u,232.,11.,if on {WHITE}else{MIST});
+            if ready {
+                match i {0=>hits.head_chip=Some(r),1=>hits.finger_chip=Some(r),2=>hits.mouse_chip=Some(r),_=>hits.mic_chip=Some(r)}
+            }
+        }
+        let edge = rect(18.,246.,113.,31.);
+        let shot = rect(249.,246.,159.,31.);
+        if ready {hits.edge_btn=Some(edge); hits.shot_btn=Some(shot);}
+        label(q,if st.bottom {"Dock at top"}else{"Dock at bottom"},25.,264.,11.,false,if over(edge){WHITE}else{MIST});
+        center(q,"Esc to stop",214.,264.,11.,MIST);
+        let capture = if st.shot_mode {format!("Capture on · {}s",45u64.saturating_sub(st.shot_started.elapsed().as_secs()))}else{"Allow screenshots".into()};
+        let offset = text_width(font_reg(),&capture,11.*s)/s;
+        label(q,&capture,402.-offset,264.,11.,false,if st.shot_mode {MINT}else if over(shot){WHITE}else{MIST});
+        let mut paint = tiny_skia::PixmapPaint::default();
+        paint.opacity = ((h-HEADER)/(FULL-HEADER)).powi(2);
+        p.draw_pixmap(0,0,layer.as_ref(),&paint,Transform::identity(),None);
     }
-
-    (pix, win_x, win_y)
+    st.hits = hits;
+    (canvas,x,y)
 }
-
 unsafe fn present(hwnd: HWND, pix: &Pixmap, x: i32, y: i32) {
     let w = pix.width() as i32;
     let h = pix.height() as i32;
@@ -1049,54 +1020,15 @@ unsafe fn present(hwnd: HWND, pix: &Pixmap, x: i32, y: i32) {
     ReleaseDC(HWND::default(), hdc_screen);
 }
 
-unsafe fn capture_lens_now(hwnd: HWND, st: &mut UiState) {
-    let s = st.scale;
-    let (lw, lh) = st.logical_size();
-    let cw = ((lw + PAD_X * 2.0) * s).ceil() as i32;
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let win_x = (screen_w - cw) / 2;
-    let win_y = 10;
-    let pill_x = win_x + (PAD_X * s).round() as i32;
-    let pill_y = win_y + (PAD_TOP * s).round() as i32;
-    let pill_w = (lw * s).round() as i32;
-    let pill_h = (lh * s).round() as i32;
-    let radius = (26.0 * s).min(pill_h as f32 * 0.5);
-    let lw_i = (lw.round() as i32).max(8);
-    let lh_i = (lh.round() as i32).max(8);
-    if let Some(bgra) = sample_desktop_bgra(hwnd, pill_x, pill_y, pill_w, pill_h) {
-        let mut small = vec![0u8; (lw_i * lh_i * 4) as usize];
-        let rw = pill_w as usize;
-        let rh = pill_h as usize;
-        for y in 0..lh_i as usize {
-            let sy = (y * rh / lh_i as usize).min(rh - 1);
-            for x in 0..lw_i as usize {
-                let sx = (x * rw / lw_i as usize).min(rw - 1);
-                let src = (sy * rw + sx) * 4;
-                let dst = (y * lw_i as usize + x) * 4;
-                small[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
-            }
-        }
-        let frame = render_liquid_glass(&small, lw_i as usize, lh_i as usize, radius / s, &mut st.lens);
-        st.lens.last_frame = frame;
-        st.lens.last_region = (pill_x, pill_y, pill_w, pill_h);
-        st.lens.last_sample = Some(Instant::now());
-    }
-}
-
 unsafe fn set_shot_mode(hwnd: HWND, st: &mut UiState, enabled: bool) {
-    if enabled {
-        // Grab ONE fresh frame right behind the pill while capture-exclusion is STILL ON,
-        // so the frozen glass matches the exact current wallpaper/window!
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        capture_lens_now(hwnd, st);
-        st.shot_mode = true;
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-        st.status_toast = "Snapshot frozen — Snipping Tool ready!".to_string();
-    } else {
-        st.shot_mode = false;
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    let affinity = if enabled { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    if SetWindowDisplayAffinity(hwnd, affinity).is_ok() {
+        st.shot_mode = enabled;
+        st.shot_started = Instant::now();
         st.lens.last_sample = None;
-        st.status_toast = "Live liquid glass ON".to_string();
+    } else {
+        eprintln!("Windows could not change screenshot protection.");
+        st.shot_started = Instant::now();
     }
 }
 
@@ -1113,80 +1045,93 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            if let Some(lock) = STATE.get() {
-                let mut st = lock.lock().unwrap();
-                st.hover_x = x;
-                st.hover_y = y;
-            }
-            LRESULT(0)
-        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if let Some(lock) = STATE.get() {
                 let mut st = lock.lock().unwrap();
-                if st.hits.stop_btn.is_some_and(|r| r.contains(x, y)) {
-                    st.phase = Phase::Idle;
-                    st.mic_held = false;
-                    st.status_toast = "Stopped (Esc)".to_string();
-                } else if st.hits.float_btn.is_some_and(|r| r.contains(x, y)) {
-                    st.mode = ViewMode::Float;
+                let hit = |area:Option<Rect>| area.is_some_and(|r|r.contains(x,y));
+                let b = &st.hits;
+                if hit(b.stop_btn) {
+                    st.enter(Phase::Idle,"Stopped");
+                } else if hit(b.shot_btn) {
+                    let enabled = !st.shot_mode;
+                    set_shot_mode(hwnd,&mut st,enabled);
+                } else if hit(b.edge_btn) {
+                    st.bottom = !st.bottom;
                     st.lens.last_sample = None;
-                } else if st.hits.shot_btn.is_some_and(|r| r.contains(x, y)) {
-                    let next = !st.shot_mode;
-                    set_shot_mode(hwnd, &mut st, next);
-                } else if st.hits.approve_btn.is_some_and(|r| r.contains(x, y)) {
-                    st.phase = Phase::Acting;
-                    st.status_toast = "Approved → sending".to_string();
-                } else if st.hits.deny_btn.is_some_and(|r| r.contains(x, y)) {
-                    st.phase = Phase::Idle;
-                    st.status_toast = "Denied → kept as draft".to_string();
-                } else if st.hits.head_chip.is_some_and(|r| r.contains(x, y)) {
+                } else if hit(b.head_chip) {
                     st.head_on = !st.head_on;
-                    st.status_toast = format!("Head tracking {}", if st.head_on { "ON" } else { "OFF" });
-                } else if st.hits.finger_chip.is_some_and(|r| r.contains(x, y)) {
+                } else if hit(b.finger_chip) {
                     st.finger_on = !st.finger_on;
-                    st.status_toast = format!("Finger tracking {}", if st.finger_on { "ON" } else { "OFF" });
-                } else if st.hits.mouse_chip.is_some_and(|r| r.contains(x, y)) {
+                } else if hit(b.mouse_chip) {
                     st.free_mouse = !st.free_mouse;
-                    st.status_toast = format!("Free mouse {}", if st.free_mouse { "ON" } else { "OFF" });
-                } else if st.hits.mic_chip.is_some_and(|r| r.contains(x, y)) {
-                    st.mic_held = !st.mic_held;
-                    st.phase = if st.mic_held { Phase::Listening } else { Phase::Idle };
-                    st.status_toast = if st.mic_held { "Listening..." } else { "Mic released" }.to_string();
-                } else if st.hits.cycle_mode.is_some_and(|r| r.contains(x, y)) {
-                    st.mode = match st.mode {
-                        ViewMode::Float => ViewMode::Compact,
-                        ViewMode::Compact => ViewMode::Detail,
-                        ViewMode::Detail => ViewMode::Compact,
-                    };
-                    if !st.shot_mode {
-                        st.lens.last_sample = None;
+                } else if hit(b.mic_chip) {
+                    let phase = if st.mic_held {Phase::Idle} else {Phase::Listening};
+                    st.enter(phase,"");
+                } else if hit(b.approve_btn) {
+                    if st.phase == Phase::Error {
+                        st.enter(Phase::Thinking,"");
+                    } else if st.phase == Phase::Confirm {
+                        st.enter(Phase::Idle,"Send approved · Preview only");
                     }
-                    st.status_toast = format!("Free mouse {}", if st.free_mouse { "ON" } else { "OFF" });
+                } else if hit(b.deny_btn) {
+                    st.enter(Phase::Idle,"Kept as draft");
+                } else if hit(b.cycle_mode) {
+                    st.expand();
                 }
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u32;
-            if let Some(p) = Phase::from_key(vk) {
-                if let Some(lock) = STATE.get() {
-                    let mut st = lock.lock().unwrap();
-                    st.phase = p;
-                    st.mic_held = p == Phase::Listening;
-                }
-            } else if vk == 0x51 || vk == 0x1B {
-                PostQuitMessage(0);
+            // Step through sample turns without a visible preview toolbar.
+            if let Some(lock) = STATE.get() {
+                let mut st = lock.lock().unwrap();
+                let next = Phase::from_key(0x31+(st.phase as u32+1)%7).unwrap();
+                st.enter(next,"");
             }
             LRESULT(0)
+        }
+        WM_SYSKEYDOWN | WM_KEYDOWN => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState,VK_MENU,VK_SHIFT};
+            let vk = wparam.0 as u32;
+            let talking = vk == 0x20 && GetKeyState(VK_MENU.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if msg == WM_SYSKEYDOWN && !talking {
+                return DefWindowProcW(hwnd,msg,wparam,lparam);
+            }
+            if lparam.0 & (1<<30) != 0 { return LRESULT(0); }
+            if let Some(lock) = STATE.get() {
+                let mut st = lock.lock().unwrap();
+                if talking {
+                    st.enter(Phase::Listening,"");
+                    st.held_key = true;
+                } else if let Some(phase) = Phase::from_key(vk) {
+                    st.enter(phase,"");
+                } else {
+                    match vk {
+                        0x1B => st.enter(Phase::Idle,"Stopped"),
+                        0x0D => st.expand(),
+                        0x42 => st.bottom = !st.bottom,
+                        0x53 => {
+                            let enabled = !st.shot_mode;
+                            set_shot_mode(hwnd,&mut st,enabled);
+                        }
+                        0x51 => PostQuitMessage(0),
+                        _ => {}
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP | WM_KILLFOCUS => {
+            if let Some(lock) = STATE.get() {
+                let mut st = lock.lock().unwrap();
+                if st.held_key && (msg == WM_KILLFOCUS || matches!(wparam.0,0x20|0x10|0x12)) {
+                    st.enter(Phase::Idle,"Mic released");
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd,msg,wparam,lparam)
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_ANIM_ID);
@@ -1220,7 +1165,7 @@ fn main() {
         RegisterClassW(&wc);
 
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(wide("GLIDE UI Preview").as_ptr()),
             WS_POPUP,
@@ -1239,10 +1184,8 @@ fn main() {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetTimer(hwnd, TIMER_ANIM_ID, 16, None);
 
-        println!("[glide-ui-preview] Polished GLIDE Floating Liquid-Glass UI running!");
-        println!("  • Click header/glider: Float ↔ Compact ↔ Detail (same glass material everywhere)");
-        println!("  • Click 'Shot' in Detail mode to freeze glass & allow Windows screenshots!");
-        println!("  • Right-click the pill (or Ctrl+C here) to quit");
+        println!("GLIDE preview · Click header to expand · Right-click or 1–7 to preview states");
+        println!("Esc stops · B docks · S allows screenshots for 45s · Q quits");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

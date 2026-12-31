@@ -67,14 +67,14 @@ static STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
 
 fn font_reg() -> &'static Font {
     FONT_REG.get_or_init(|| {
-        let bytes = include_bytes!("../../buadive-engine/assets/fonts/Inter-Regular.ttf");
+        let bytes = include_bytes!("../../engine/assets/fonts/Inter-Regular.ttf");
         Font::from_bytes(bytes.as_slice(), FontSettings::default()).expect("Inter-Regular.ttf")
     })
 }
 
 fn font_bold() -> &'static Font {
     FONT_BOLD.get_or_init(|| {
-        let bytes = include_bytes!("../../buadive-engine/assets/fonts/Inter-SemiBold.ttf");
+        let bytes = include_bytes!("../../engine/assets/fonts/Inter-SemiBold.ttf");
         Font::from_bytes(bytes.as_slice(), FontSettings::default()).expect("Inter-SemiBold.ttf")
     })
 }

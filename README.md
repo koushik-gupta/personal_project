@@ -1,15 +1,15 @@
-# GLIDE × Streamlined BUADive Engine
+# GLIDE Desktop Assistant
 
-Contains two standalone Rust subprojects:
+Native Rust desktop automation engine paired with a standalone floating liquid-glass UI preview.
 
-- **`buadive-engine/`** — Streamlined copy of [BUADive](https://github.com/AliSharjeell/BUADive) (MIT License) with docs/training/scripts excluded, Companion/Settings/updater/app_control disconnected (not deleted), Dynamic Notch kept active for testing, free mouse enabled (`pointer_independent_mode = false`), streaming execution enabled, and Win32 hold-to-talk enabled (`Alt+Shift+Space`).
-- **`glide-ui-preview/`** — Standalone native Rust (`tiny-skia` + `fontdue` + Win32 layered window) floating GLIDE liquid-glass UI preview featuring the folded manta glider emblem, blinking eyes, smooth cross-faded background optical refraction (19-tap Gaussian blur, chromatic dispersion, 165% saturation), `Float / Compact / Detail` modes, targeted `Confirm` prompt, and a `Shot` mode for clean screenshots.
+- **`engine/`** — Streamlined Rust runtime pre-tuned for free-mouse control (`pointer_independent_mode = false`), streaming execution, and Win32 hold-to-talk (`Alt+Shift+Space`). Uses the compact notch window during testing; companion/settings/updater modules are kept disconnected.
+- **`glide-ui-preview/`** — Standalone native Rust (`tiny-skia` + `fontdue` + Win32 layered window) floating liquid-glass UI preview with the GLIDE manta glider emblem, blinking eyes, smooth cross-faded optical refraction, `Float / Compact / Detail` modes, targeted `Confirm` prompt, and a `Shot` mode for clean screenshots.
 
-## Run `buadive-engine`
+## Run `engine`
 ```powershell
-cd buadive-engine
-cargo build --release --offline -p buadive-app
-.\target\release\buadive.exe
+cd engine
+cargo build --release --offline -p glide-app
+.\target\release\glide.exe
 ```
 
 ## Run `glide-ui-preview`
@@ -25,4 +25,4 @@ cargo build --release --offline
 - Right-click the pill (or `Ctrl+C` in the terminal) to quit
 
 ## License
-`buadive-engine/` is based on BUADive, Copyright (c) 2026 Ali Sharjeel, licensed under the MIT License. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE) for full copyright and license terms.

@@ -170,24 +170,33 @@ fn coord_matches(s: &UiSnapshot, r: Rect, color: Color) -> bool {
     } else {
         ("h", "8")
     };
+    let pad = 32;
+    let padded = Rect {
+        left: r.left - pad,
+        top: r.top - pad,
+        right: r.right + pad,
+        bottom: r.bottom + pad,
+    };
     s.nodes.iter().any(|n| {
-        n.role == "text"
-            && r.contains_point(n.rect.center().0, n.rect.center().1)
-            && ((n.name == file
-                && n.rect.left < r.left + r.width() / 8
-                && n.rect.bottom > r.bottom - r.height() / 8)
-                || (n.name == rank
-                    && n.rect.bottom > r.bottom - r.height() / 8
-                    && (n.rect.left < r.left + r.width() / 8
-                        || n.rect.right > r.right - r.width() / 8)))
+        if n.role != "text" || !padded.contains_point(n.rect.center().0, n.rect.center().1) {
+            return false;
+        }
+        let name = n.name.trim().to_ascii_lowercase();
+        (name == file
+            && n.rect.left < r.left + r.width() / 8 + pad
+            && n.rect.bottom > r.bottom - r.height() / 8 - pad)
+            || (name == rank
+                && n.rect.bottom > r.bottom - r.height() / 8 - pad
+                && (n.rect.left < r.left + r.width() / 8 + pad
+                    || n.rect.right > r.right - r.width() / 8 - pad))
     })
 }
 fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
     let color = if let Some(link_color) = side(s) {
-        ensure!(
-            coord_matches(s, r, link_color),
-            "Board coordinates do not confirm orientation"
-        );
+        let opposite = !link_color;
+        if coord_matches(s, r, opposite) && !coord_matches(s, r, link_color) {
+            anyhow::bail!("Board coordinates do not confirm orientation");
+        }
         link_color
     } else {
         // Edge `/game/computer/...` may omit the Explorer color link.

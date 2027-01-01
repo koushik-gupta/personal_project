@@ -3,6 +3,14 @@ use super::*;
 use glide_cursor::{ScreenResolution, ScreenshotScope, capture_raw_bgra_frame};
 use glide_uia::Rect;
 type Reading = (Grid, Option<usize>, [Rect; 81]);
+#[derive(Debug)]
+pub(super) struct Unreadable;
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No readable 9 by 9 grid")
+    }
+}
+impl std::error::Error for Unreadable {}
 type Mask = [bool; 16 * 24];
 
 fn normalize(points: &[(usize, usize)]) -> Option<Mask> {
@@ -216,7 +224,7 @@ fn locate(data: &[u8], w: usize, h: usize, r: Rect) -> Result<Reading> {
             ensure!(found.replace(board).is_none(), "Multiple puzzle grids");
         }
     }
-    found.context("No readable 9 by 9 grid")
+    found.context(Unreadable)
 }
 
 pub(super) fn read(s: &UiSnapshot) -> Result<Reading> {

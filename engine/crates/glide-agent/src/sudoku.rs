@@ -196,7 +196,7 @@ impl Puzzle {
                 fixed[i] = 255;
                 continue;
             }
-            let d = match value.context("Unreadable cell")? {
+            let d = match value.context(canvas::Unreadable)? {
                 "blank" | "empty" | "" => 0,
                 v => v.parse::<u8>()?,
             };
@@ -239,7 +239,32 @@ impl Puzzle {
         ))
     }
     fn consistent(&self, other: &Self, expected: &Grid) -> bool {
-        self.page == other.page && self.fixed == other.fixed && other.digits == *expected
+        if self.page != other.page {
+            tracing::warn!(
+                window_changed = self.page.0 != other.page.0,
+                document_changed = self.page.1 != other.page.1,
+                url_changed = self.page.2 != other.page.2,
+                "Sudoku binding changed"
+            );
+            return false;
+        }
+        let mut matches = true;
+        for (i, &digit) in expected.iter().enumerate() {
+            if other.digits[i] != digit || self.fixed[i] != other.fixed[i] {
+                tracing::warn!(
+                    row = i / 9 + 1,
+                    column = i % 9 + 1,
+                    previous = self.digits[i],
+                    expected = digit,
+                    observed = other.digits[i],
+                    fixed = self.fixed[i],
+                    observed_fixed = other.fixed[i],
+                    "Sudoku cell mismatch"
+                );
+                matches = false;
+            }
+        }
+        matches
     }
 }
 fn direction(a: usize, b: usize) -> (&'static str, usize) {
@@ -253,6 +278,42 @@ fn direction(a: usize, b: usize) -> (&'static str, usize) {
         ("left", a - 1)
     }
 }
+type Observation = (Puzzle, UiSnapshot, [glide_uia::Rect; 81]);
+
+// A successful OCR pass can still contain a faded digit. Use the existing
+// settling budget for both unreadable frames and readable disagreements.
+// Only the final attempt forces a full document refresh.
+async fn settle<F: std::future::Future<Output = Result<Observation>>>(
+    observe: &impl Fn(bool) -> F,
+    previous: &Puzzle,
+    expected: &Grid,
+    selection: Option<usize>,
+) -> Result<Observation> {
+    const ATTEMPTS: usize = 10;
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        }
+        match observe(attempt + 1 == ATTEMPTS).await {
+            Ok((candidate, page, bounds)) => {
+                let matches = previous.consistent(&candidate, expected);
+                ensure!(candidate.page == previous.page, "Puzzle document changed");
+                if matches && selection.is_none_or(|i| candidate.selected == Some(i)) {
+                    if attempt > 0 {
+                        tracing::info!(attempt, "Sudoku observation recovered");
+                    }
+                    return Ok((candidate, page, bounds));
+                }
+            }
+            Err(e) if e.is::<canvas::Unreadable>() => {
+                tracing::debug!(attempt, error=%e, "Waiting for readable puzzle");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    anyhow::bail!("Puzzle did not settle to the expected grid or selection")
+}
+
 pub(crate) async fn run(
     exec: &crate::executor::ToolExecutor,
     hub: &SteeringHub,
@@ -281,38 +342,9 @@ pub(crate) async fn run(
         let (puzzle, rects) = Puzzle::read(&s)?;
         Ok::<_, anyhow::Error>((puzzle, s, rects))
     };
-    let read = || async {
-        // Transient row/column/3x3 box completion animations on web Sudoku boards
-        // last ~500-900 ms. Retry per read (with zero delay when clean) instead of
-        // burning a single global budget across all 81 cells.
-        let mut last_err = None;
-        for attempt in 0..10 {
-            ensure!(!hub.is_cancelled() && !hub.is_paused(), "Interrupted puzzle");
-            match observe(attempt > 0).await {
-                Ok(val) => return Ok(val),
-                Err(e) => {
-                    let msg = e.to_string();
-                    let transient = msg.contains("No readable 9 by 9 grid")
-                        || msg.contains("Focus the Sudoku canvas")
-                        || msg.contains("Unreadable cell")
-                        || msg.contains("Mistake count unavailable");
-                    if !transient {
-                        return Err(e);
-                    }
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No readable 9 by 9 grid")))
-    };
-    let (mut current, start, _) = observe(true).await?;
-    let confirmed = read().await?.0;
-    ensure!(
-        current.consistent(&confirmed, &current.digits),
-        "Unstable initial clues"
-    );
-    current = confirmed;
+    let (initial, start, _) = observe(true).await?;
+    let (mut current, mut page, mut bounds) =
+        settle(&observe, &initial, &initial.digits, None).await?;
     let mut gate = crate::games::GameGate::new(crate::games::Category::StaticPuzzle, &start, hub);
     let t = std::time::Instant::now();
     let solution =
@@ -329,14 +361,8 @@ pub(crate) async fn run(
         let mut use_tap = false;
         let mut tapped = false;
         loop {
-            let (now, page, bounds) = read().await?;
-            if now != current {
-                if current.consistent(&now, &current.digits) {
-                    current = now;
-                } else {
-                    anyhow::bail!("Puzzle changed before input");
-                }
-            }
+            // The just-verified post-input observation is also the next
+            // pre-input state. Live target and cancellation checks still run.
             ensure!(
                 !notes_enabled(&page),
                 "Turn off notes before entering digits"
@@ -364,18 +390,8 @@ pub(crate) async fn run(
                 gate.check(&page, hub, "click", serde_json::json!({"x":x,"y":y}))?;
                 glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
                 glide_cursor::input::window_tap(hwnd, x, y)?;
-                let mut focused_ok = None;
-                for _ in 0..5 {
-                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
-                    if let Ok((cand, _, _)) = read().await {
-                        if current.consistent(&cand, &expected) && cand.selected == Some(target) {
-                            focused_ok = Some(cand);
-                            break;
-                        }
-                    }
-                }
-                let focused = focused_ok.context("Could not verify new selection")?;
-                current = focused;
+                (current, page, bounds) =
+                    settle(&observe, &current, &expected, Some(target)).await?;
                 tapped = true;
                 use_tap = false;
                 continue;
@@ -411,26 +427,16 @@ pub(crate) async fn run(
                 "cell input"
             );
             tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-            let (mut after, _, _) = read().await?;
-            if !typing && after == current {
-                // Wait for a late arrow response first. A coordinate is never reused.
+            let mut observed = settle(&observe, &current, &expected, None).await?;
+            if !typing && observed.0 == current {
                 tokio::time::sleep(std::time::Duration::from_millis(110)).await;
-                let (fresh, _, _) = read().await?;
-                if fresh == current {
-                    use_tap = true;
-                    continue;
-                }
-                after = fresh;
+                observed = settle(&observe, &current, &expected, None).await?;
+                use_tap = observed.0 == current;
             }
-            ensure!(
-                current.consistent(&after, &expected),
-                "Unexpected digit, puzzle reset or mistake"
-            );
-            ensure!(
-                typing || after.selected == Some(next),
-                "Unexpected navigation"
-            );
-            current = after;
+            if !typing && !use_tap && observed.0.selected != Some(next) {
+                observed = settle(&observe, &current, &expected, Some(next)).await?;
+            }
+            (current, page, bounds) = observed;
             if typing {
                 break;
             }
@@ -579,4 +585,48 @@ fn accessible_grid_checks_focus_notes_and_clues() {
         });
     }
     assert!(Puzzle::read(&s).unwrap().0 == unfocused);
+}
+
+#[tokio::test]
+async fn settle_retries_missing_digit_but_never_adopts_a_different_puzzle() {
+    use std::cell::Cell;
+    let mut puzzle = Puzzle {
+        page: (1, "page-1".into(), "puzzle".into()),
+        digits: [0; 81],
+        fixed: [0; 81],
+        selected: Some(5),
+    };
+    puzzle.digits[2] = 7;
+    let mut expected = puzzle.digits;
+    expected[5] = 4;
+    let calls = Cell::new(0);
+    let resets = Cell::new(0);
+    let sequence = |reset: bool| {
+        calls.set(calls.get() + 1);
+        if reset {
+            resets.set(resets.get() + 1);
+        }
+        let mut next = puzzle.clone();
+        next.digits = expected;
+        match calls.get() {
+            1 => return std::future::ready(Err(canvas::Unreadable.into())),
+            2 => next.digits[2] = 0,
+            3 => next.digits[5] = 0,
+            _ => next.selected = Some(6),
+        }
+        std::future::ready(Ok((next, UiSnapshot::default(), [Default::default(); 81])))
+    };
+    let (confirmed, _, _) = settle(&sequence, &puzzle, &expected, None).await.unwrap();
+    assert_eq!(confirmed.digits, expected);
+    assert_eq!((calls.get(), resets.get()), (4, 0));
+    let mut other = puzzle.clone();
+    other.page.1 = "page-2".into();
+    assert!(settle(&sequence, &other, &expected, None).await.is_err());
+    assert_eq!(calls.get(), 5);
+    assert!(
+        settle(&sequence, &puzzle, &puzzle.digits, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(resets.get(), 1);
 }

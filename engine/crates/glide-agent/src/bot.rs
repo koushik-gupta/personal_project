@@ -325,20 +325,39 @@ fn unique_reply(board:&Board, side:Color, grid:&Grid)->Option<Move>{
     unique_matching_reply(board, |next| matches_grid(next,side,grid))
 }
 
-fn unique_matching_reply(board:&Board, matches:impl Fn(&Board)->bool)->Option<Move>{
-    let mut found=None;
-    let mut ambiguous=false;
-    board.generate_moves(|list|{
+// When occupancy alone is ambiguous (notably a promotion), use any
+// accessible piece identities on the board. Without them the tie remains.
+fn grid_replies(s: &UiSnapshot, rect: Rect, expected: &Board, side: Color, grid: &Grid)
+    -> (Option<Move>, usize) {
+    matching_replies(expected, |b| matches_grid(b, side, grid)
+        && orientation(s, rect, b, Some(side)).is_ok_and(|facing| facing == side))
+}
+
+fn unique_matching_reply(board: &Board, matches: impl Fn(&Board) -> bool) -> Option<Move> {
+    matching_replies(board, matches).0
+}
+
+fn matching_replies(board: &Board, matches: impl Fn(&Board) -> bool) -> (Option<Move>, usize) {
+    let mut found = None;
+    let mut count = 0;
+    board.generate_moves(|list| {
         for mv in list {
-            let mut next=board.clone();
+            let mut next = board.clone();
             next.play_unchecked(mv);
             if matches(&next) {
-                if found.replace(mv).is_some(){ambiguous=true;return true}
+                count += 1;
+                found = Some(mv);
             }
         }
         false
     });
-    if ambiguous {None} else {found}
+    (found.filter(|_| count == 1), count)
+}
+
+// An image import may lack castling and en-passant metadata. Compare only
+// observable pieces and turn, keeping rights from the local legal successor.
+fn same_layout(a: &Board, b: &Board) -> bool {
+    a.side_to_move() == b.side_to_move() && changed_squares(a, b, Color::White) == 0
 }
 
 #[derive(Debug, PartialEq)]
@@ -351,42 +370,39 @@ enum Progress {
 // before testing the legal replies against the same pre-move frame.
 fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
                 observed: Option<&Board>) -> Option<Progress> {
+    let own_mask = changed_squares(before, expected, side);
+    let reply_mask = mask & !own_mask;
     if let Some(live) = observed {
-        if let Some(mv) = unique_matching_reply(expected, |b| b.hash() == live.hash()) {
+        if let Some(mv) = unique_matching_reply(expected, |b| same_layout(b, live)) {
             return Some(Progress::Reply(mv));
         }
     }
-    let covers = |b: &Board| {
-        let changed = changed_squares(before, b, side);
-        changed != 0 && changed & mask == changed
-    };
-    if mask != 0 {
-        // An exact castle also covers an ordinary rook move. Prefer the
-        // complete explanation before allowing cleared highlights.
-        let exact = |b: &Board| changed_squares(before, b, side) == mask;
-        if let Some(mv) = unique_matching_reply(expected, exact)
-            .or_else(|| {
-                // When our own move's squares are already inside `mask`, isolate the
-                // opponent's reply squares so cleared highlights don't make `covers` ambiguous.
-                let own_mask = changed_squares(before, expected, side);
-                let reply_mask = mask & !own_mask;
-                if reply_mask != 0 && own_mask != 0 {
-                    unique_matching_reply(expected, |b| {
-                        let rc = changed_squares(expected, b, side);
-                        rc != 0 && rc == reply_mask
-                    })
-                } else {
-                    None
-                }
-            })
-            .or_else(|| unique_matching_reply(expected, covers))
-        {
+    let mut exact_count = 0;
+    let mut covered_count = 0;
+    if mask != 0 && mask != own_mask {
+        // For a fast reply compare the complete transition. Subtracting the
+        // own move loses shared squares on recaptures and en passant.
+        let (exact, count) = matching_replies(expected, |b| changed_squares(before, b, side) == mask);
+        exact_count = count;
+        if let Some(mv) = exact {
+            return Some(Progress::Reply(mv));
+        }
+        let (covered, count) = matching_replies(expected, |b| {
+            let changed = changed_squares(before, b, side);
+            changed != 0 && changed & mask == changed
+        });
+        covered_count = count;
+        if let Some(mv) = covered {
             return Some(Progress::Reply(mv));
         }
     }
-    let own_visible = before.hash() != expected.hash()
-        && observed.is_some_and(|b| b.hash() == expected.hash());
-    (own_visible || covers(expected)).then_some(Progress::Own)
+    // Never use an ambiguous two-ply frame as the own-move checkpoint.
+    let own_visible = own_mask != 0 && covered_count == 0 && (own_mask & mask == own_mask
+        || observed.is_some_and(|b| same_layout(expected, b)));
+    tracing::info!(mask=format_args!("{mask:016x}"), own_mask=format_args!("{own_mask:016x}"),
+        reply_mask=format_args!("{reply_mask:016x}"), observed=observed.is_some(),
+        exact_count, covered_count, own_visible, "Chess delta without unique reply");
+    own_visible.then_some(Progress::Own)
 }
 
 // Locate a board without a site name or DOM class. Look for a scan line
@@ -979,30 +995,34 @@ impl Game {
         );
         Some((b, moves, h))
     }
-    fn visual_progress(&self, s: &UiSnapshot, own: Option<Move>, expected: &Board)
+    fn visual_progress(&self, s: &UiSnapshot, own: Option<Move>, expected: &Board, stalled: bool)
         -> Option<((Board, Vec<String>, Vec<u64>), BoardFrame)> {
         let base = self.baseline.as_ref()?;
         let crop = board_crop(s, self.rect)?;
         let frame = BoardFrame::from_crop(&crop)?;
         let mask = base.changes(&frame);
-        // An image import may start mid-game. Replayed rows must include our
-        // actual position followed by the dispatched move, if any.
-        let anchor = if own.is_some() {
-            vec![self.board.hash(), expected.hash()]
-        } else {
-            vec![self.board.hash()]
+        // Match the end position against legal successors, including when
+        // scrolled rows are only available in the full document.
+        let replayed = position(s, &[])
+            .or_else(|| replay(s.nodes.iter().filter_map(row_label), &[]))
+            .map(|(board, _, _)| board);
+        let observed = match replayed {
+            Some(board) if board.side_to_move() != expected.side_to_move() => Some(board),
+            other => exposed_position(s).or(other),
         };
-        let observed = position(s, &[]).and_then(|(board, _, hashes)| {
-            (hashes.ends_with(&anchor)
-                || (hashes.len() > 1 && hashes[..hashes.len() - 1].ends_with(&anchor)))
-                .then_some(board)
-        }).or_else(|| exposed_position(s));
         let mut reply = continuation(&self.board, expected, self.color, mask, observed.as_ref());
-        if mask != 0 && !matches!(reply, Some(Progress::Reply(_))) {
+        // An unchanged crop alone cannot establish a new move. On a stall,
+        // require independent piece evidence against the previous position.
+        let projection_changed = stalled && mask == 0
+            && orientation(s, self.rect, &self.board, Some(self.color)).is_err();
+        if (mask != 0 || projection_changed) && !matches!(reply, Some(Progress::Reply(_))) {
             // Recover missing frame edges from the same crop. Occupancy alone
             // cannot distinguish promotions or two captures by the same piece.
             let grid = classify_grid(&crop.bgra, crop.width as usize, crop.height as usize)?;
-            if let Some(mv) = unique_reply(expected, self.color, &grid) {
+            let (candidate, count) = grid_replies(s, self.rect, expected, self.color, &grid);
+            tracing::info!(occupancy_matches=count, occupied=grid.occupied.count_ones(), stalled,
+                "Chess occupancy fallback");
+            if let Some(mv) = candidate {
                 reply = Some(Progress::Reply(mv));
             } else if own.is_some() && matches_grid(expected, self.color, &grid) {
                 reply = Some(Progress::Own);
@@ -1146,34 +1166,49 @@ impl Game {
         let mut changed_at = Instant::now();
         let mut prior = None;
         let mut observed_own = None;
-        let mut rescanned=false;
+        let mut pending = mv;
+        let mut rescanned = false;
+        let mut recovery = crate::games::Recovery::default();
         loop {
             self.guard()?;
-            ensure!(
-                started.elapsed() < Duration::from_secs(8),
-                "No verified reply; no replay"
-            );
             let verify = Instant::now();
-            let mut s = self.read(uia).await?;
-            if !rescanned && started.elapsed()>Duration::from_millis(1100) {
+            let elapsed = observed_own.unwrap_or(started).elapsed();
+            let stalled = elapsed >= Duration::from_secs(8);
+            let s = if stalled || (!rescanned && elapsed > Duration::from_millis(1100)) {
+                if stalled {
+                    recovery.take().context("No verified reply after full board rescans; no replay")?;
+                    tracing::warn!(plies=self.moves.len(), "Reacquiring stalled chess position");
+                }
+                let fresh = observe(uia, &self.cfg, self.hwnd, true).await?;
                 self.guard()?;
-                s = observe(uia, &self.cfg, self.hwnd, true).await?;
-                ensure!(binding(&s)? == self.binding && chess_board_rect(&s) == Some(self.rect),
+                ensure!(binding(&fresh)? == self.binding && chess_board_rect(&fresh) == Some(self.rect),
                     "recovery.binding_changed");
                 rescanned = true;
+                fresh
+            } else {
+                self.read(uia).await?
+            };
+            if let Some(piece) = promotion
+                && let Some((x, y)) = picker(&s, piece, self.rect)
+            {
+                self.tap(uia, x, y, Some(piece), true).await?;
+                promotion = None;
+                continue;
             }
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
-                if let Some((candidate,frame))=self.visual_progress(&s,mv,&expected) {
+                if let Some((candidate,frame))=self.visual_progress(&s,pending,&expected,stalled) {
                     // A transient animation cannot authorize a second move.
                     tokio::time::sleep(Duration::from_millis(55)).await;
                     self.guard()?;
                     if let Some(stable) = BoardFrame::capture(&s,self.rect)
                         .filter(|next| frame.changes(next) == 0) {
-                        if candidate.1.len() == required + 1 && candidate.0.side_to_move()==self.color {
-                            self.baseline=Some(stable);
-                        }
-                        progress=Some(candidate);
+                        // Advance the frame and the corresponding logical position
+                        // together. Subsequent deltas now contain only the reply.
+                        self.baseline = Some(stable);
+                        progress = Some(candidate);
+                    } else {
+                        tracing::info!("Chess candidate changed during verification");
                     }
                 }
             }
@@ -1182,19 +1217,15 @@ impl Game {
                 return Ok((self.recover(uia,&s).await?,None));
             }
             if let Some((b, moves, h)) = progress {
-                if moves.len() >= required {
+                if moves.len() >= required && moves.len() > self.moves.len() {
                     ensure!(
                         h[required] == expected.hash(),
                         "Unexpected move or promotion"
                     );
                     let status = b.status();
-                    if observed_own.is_none() {
-                        observed_own = Some(Instant::now());
-                    }
-                    tracing::info!(
-                        verify_ms = verify.elapsed().as_millis() as u64,
-                        "move verified"
-                    );
+                    observed_own.get_or_insert_with(Instant::now);
+                    tracing::info!(plies=moves.len(), verify_ms=verify.elapsed().as_millis() as u64,
+                        "move verified");
                     if status != GameStatus::Ongoing || is_chess_game_over(&s) {
                         self.moves = moves;
                         return Ok((
@@ -1218,11 +1249,13 @@ impl Game {
                         self.moves = moves;
                         return Ok((s, None));
                     }
-                } else if let Some(piece) = promotion
-                    && let Some((x, y)) = picker(&s, piece, self.rect)
-                {
-                    self.tap(uia, x, y, Some(piece), false).await?;
+                    ensure!(moves.len() == required, "Unexpected chess history length");
+                    self.board = b;
+                    self.moves = moves;
+                    self.history = h;
+                    pending = None;
                     promotion = None;
+                    rescanned = false;
                 }
             }
             // UIA wakes are hints. Ads and unrelated controls must not trigger
@@ -1816,8 +1849,46 @@ mod frame_tests {
             assert_eq!(continuation(&start, &own, side, 0, Some(&own)), Some(Progress::Own));
             assert_eq!(continuation(&own, &own, side, 1, None), None);
             assert_eq!(continuation(&own, &own, side, u64::MAX, None), None);
+            assert_eq!(continuation(&start, &own, side, u64::MAX, Some(&own)), None);
             assert_eq!(continuation(&own, &own, side, all, Some(&both)), Some(Progress::Reply(reply)));
         }
+    }
+
+    #[test]
+    fn reply_after_own_checkpoint_preserves_shared_destination_and_en_passant() {
+        for (prefix, own, reply) in [
+            ("1. e4 c5", "d4", "cxd4"),
+            ("1. e4 d5 2. e5", "f5", "exf6"),
+            ("1. f3 e5", "g4", "Qh4#"),
+        ] {
+            let (mut checkpoint, _, _) = replay(prefix.split_whitespace(), &[]).unwrap();
+            let before = checkpoint.clone();
+            checkpoint.play_unchecked(parse_san_move(&before, own).unwrap());
+            let mv = parse_san_move(&checkpoint, reply).unwrap();
+            let mut after = checkpoint.clone();
+            after.play_unchecked(mv);
+            for side in [Color::White, Color::Black] {
+                let own_mask = changed_squares(&before, &checkpoint, side);
+                assert_eq!(continuation(&before, &checkpoint, side, own_mask, None), Some(Progress::Own));
+                assert_eq!(continuation(&checkpoint, &checkpoint, side, 0, Some(&checkpoint)), None);
+                let delta = changed_squares(&checkpoint, &after, side);
+                assert_eq!(continuation(&checkpoint, &checkpoint, side, delta, None), Some(Progress::Reply(mv)));
+            }
+        }
+    }
+
+    #[test]
+    fn legal_layout_recovers_when_image_omits_rights_and_pixels_are_ambiguous() {
+        let mut imported: Board = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b - - 0 1".parse().unwrap();
+        let (live, _, _) = replay("1. e4 c5".split_whitespace(), &[]).unwrap();
+        let mv = parse_san_move(&imported, "c5").unwrap();
+        assert_eq!(continuation(&imported, &imported, Color::White, u64::MAX, Some(&live)), Some(Progress::Reply(mv)));
+        imported.play_unchecked(mv);
+        assert_ne!(imported.hash(), live.hash());
+        assert!(same_layout(&imported, &live));
+        assert_eq!(matching_replies(&imported, |_| false), (None, 0));
+        let (candidate, count) = matching_replies(&imported, |_| true);
+        assert!(candidate.is_none() && count > 1);
     }
 
     #[test]
@@ -1836,6 +1907,15 @@ mod frame_tests {
         let mask = changed_squares(&start, &end, Color::White);
         assert_eq!(continuation(&start, &start, Color::White, mask, None), None);
         assert_eq!(continuation(&start, &start, Color::White, mask, Some(&end)), Some(Progress::Reply(promotion)));
+        let grid = Grid {occupied: end.occupied().0.swap_bytes(), marginal:0, side:None};
+        let mut s = UiSnapshot::default();
+        let rect = Rect {left:0, top:0, right:480, bottom:480};
+        assert_eq!(grid_replies(&s, rect, &start, Color::White, &grid), (None, 4));
+        s.nodes.push(glide_uia::UiNode {
+            name: "Black Queen".into(), rect: Rect {left:10, top:430, right:50, bottom:470},
+            ..Default::default()
+        });
+        assert_eq!(grid_replies(&s, rect, &start, Color::White, &grid), (Some(promotion), 1));
     }
 
     #[test]

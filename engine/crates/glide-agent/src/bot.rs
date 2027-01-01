@@ -141,29 +141,86 @@ impl BoardFrame {
         Some(Self(pixels))
     }
 
-    // Count changes to local detail, ignoring uniform last-move tints.
-    // Compare channels independently so equal-luminance pieces still register.
-    fn changes(&self, next: &Self) -> u64 {
-        let mut mask = 0;
-        for (cell, (a, b)) in self.0.chunks_exact(256).zip(next.0.chunks_exact(256)).enumerate() {
-            let mut changed = 0;
-            for i in 0..256 {
-                if i % 16 >= 14 || i / 16 >= 14 {
-                    continue;
+    /// Estimates a square's current background color (normal or highlighted)
+    /// using the median of its 60 perimeter pixels inside the 16x16 cell sample.
+    fn square_border_bg(cell: &[[i16; 3]]) -> [i16; 3] {
+        let mut ch = [[0i16; 60]; 3];
+        let mut n = 0usize;
+        for r in 0..16 {
+            for c in 0..16 {
+                if r == 0 || r == 15 || c == 0 || c == 15 {
+                    let p = cell[r * 16 + c];
+                    ch[0][n] = p[0];
+                    ch[1][n] = p[1];
+                    ch[2][n] = p[2];
+                    n += 1;
                 }
-                if [i + 2, i + 32].into_iter().any(|j| {
-                    (0..3).any(|c| {
-                        let old = a[i][c] - a[j][c];
-                        let new = b[i][c] - b[j][c];
-                        (old - new).abs() >= 8
-                            && (old.signum() != new.signum() || old.abs().min(new.abs()) < 8)
-                    })
-                }) {
-                    changed += 1;
-                    if changed >= 12 {
-                        mask |= 1u64 << cell;
-                        break;
+            }
+        }
+        let mut bg = [0i16; 3];
+        for k in 0..3 {
+            ch[k][..n].sort_unstable();
+            bg[k] = ch[k][n / 2];
+        }
+        bg
+    }
+
+    #[inline]
+    fn max_channel_diff(a: [i16; 3], b: [i16; 3]) -> i16 {
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
+    }
+
+    /// Theme- and highlight-invariant square change mask.
+    /// Ignores uniform or semi-transparent background highlight transitions on
+    /// both empty and occupied squares, while reliably detecting piece entry,
+    /// exit, and piece-for-piece captures.
+    fn changes(&self, next: &Self) -> u64 {
+        const FG_THRESH: i16 = 20;
+        const PIECE_COLOR_THRESH: i16 = 20;
+        const MIN_CHANGED_PIXELS: usize = 16;
+        let mut mask = 0u64;
+        for (cell, (a, b)) in self
+            .0
+            .chunks_exact(256)
+            .zip(next.0.chunks_exact(256))
+            .enumerate()
+        {
+            let bg_a = Self::square_border_bg(a);
+            let bg_b = Self::square_border_bg(b);
+            let mut changed = 0usize;
+            // Scan interior 12x12 (r,c in 2..14) to stay clear of
+            // corner coordinate glyphs and 1px border anti-aliasing.
+            for r in 2..14 {
+                for c in 2..14 {
+                    let i = r * 16 + c;
+                    let fg_a = Self::max_channel_diff(a[i], bg_a) >= FG_THRESH;
+                    let fg_b = Self::max_channel_diff(b[i], bg_b) >= FG_THRESH;
+                    let pixel_changed = if fg_a != fg_b {
+                        true
+                    } else if fg_a && fg_b {
+                        let rel_a = [a[i][0] - bg_a[0], a[i][1] - bg_a[1], a[i][2] - bg_a[2]];
+                        let rel_b = [b[i][0] - bg_b[0], b[i][1] - bg_b[1], b[i][2] - bg_b[2]];
+                        // Require both raw and background-relative change so neither
+                        // a uniform tint on textured squares nor a cleared highlight
+                        // behind an opaque piece registers as a move.
+                        Self::max_channel_diff(a[i], b[i]) >= PIECE_COLOR_THRESH
+                            && Self::max_channel_diff(rel_a, rel_b) >= PIECE_COLOR_THRESH
+                    } else {
+                        false
+                    };
+                    if pixel_changed {
+                        changed += 1;
+                        if changed >= MIN_CHANGED_PIXELS {
+                            mask |= 1u64 << cell;
+                            break;
+                        }
                     }
+                }
+                if (mask & (1u64 << cell)) != 0 {
+                    break;
                 }
             }
         }
@@ -381,6 +438,32 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
             return Some(Progress::Reply(mv));
         }
     }
+    // Before our own move is checkpointed (own_mask != 0) with no full-board
+    // observation, NEVER jump 2 plies from a raw visual mask (exact or covered).
+    // Checkpoint Progress::Own as soon as own_mask bits appear, even if extra
+    // previous-move highlight or recapture bits are also set.
+    if own_mask != 0 && observed.is_none() {
+        let own_visible = (own_mask & mask) == own_mask;
+        if own_visible {
+            tracing::info!(
+                source = "own_checkpoint",
+                mask = format_args!("{mask:016x}"),
+                own_mask = format_args!("{own_mask:016x}"),
+                reply_mask = format_args!("{reply_mask:016x}"),
+                "Checkpointing own move before evaluating opponent reply"
+            );
+            return Some(Progress::Own);
+        }
+        tracing::info!(
+            mask = format_args!("{mask:016x}"),
+            own_mask = format_args!("{own_mask:016x}"),
+            reply_mask = format_args!("{reply_mask:016x}"),
+            observed = false,
+            own_visible = false,
+            "Waiting for own move checkpoint"
+        );
+        return None;
+    }
     let mut exact_count = 0;
     let mut covered_count = 0;
     if mask != 0 && mask != own_mask {
@@ -401,16 +484,6 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
         });
         covered_count = count;
         if let Some(mv) = covered {
-            // Never infer a 2-ply reply from a dirty subset mask before our own
-            // move is checkpointed; wait for the board to settle instead of premoving.
-            if own_mask != 0 && observed.is_none() {
-                tracing::info!(source="covered_deferred", mask=format_args!("{mask:016x}"),
-                    own_mask=format_args!("{own_mask:016x}"),
-                    reply_mask=format_args!("{reply_mask:016x}"),
-                    reply=%display_san_move(expected, mv),
-                    "Deferring unconfirmed 2-ply subset reply");
-                return None;
-            }
             tracing::info!(source="covered", mask=format_args!("{mask:016x}"),
                 own_mask=format_args!("{own_mask:016x}"),
                 reply=%display_san_move(expected, mv),
@@ -533,8 +606,106 @@ fn snap_board_top(
     estimates[estimates.len() / 2]
 }
 
+/// Returns true when two board rectangles agree within `tol` pixels on every edge.
+#[inline]
+fn rects_close(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.left - b.left).abs() <= tol
+        && (a.top - b.top).abs() <= tol
+        && (a.right - b.right).abs() <= tol
+        && (a.bottom - b.bottom).abs() <= tol
+}
+
 async fn observe(uia:&glide_uia::UiaEngine,cfg:&glide_core::AppConfig,hwnd:isize,reset:bool)->Result<UiSnapshot>{
     observe_locked(uia,cfg,hwnd,reset,None).await
+}
+
+/// Refines a coarse P720 board rect using a tighter padded region capture
+/// and median-of-7 internal edge snapping on both horizontal and vertical axes.
+fn refine_board_rect_tight(coarse: Rect) -> Rect {
+    use glide_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
+    const PAD: i32 = 16;
+    let probe = Rect {
+        left: (coarse.left - PAD).max(0),
+        top: (coarse.top - PAD).max(0),
+        right: coarse.right + PAD,
+        bottom: coarse.bottom + PAD,
+    };
+    let Ok(f) = capture_raw_bgra_frame(
+        ScreenResolution::P720,
+        ScreenshotScope::Region {
+            left: probe.left,
+            top: probe.top,
+            width: probe.width(),
+            height: probe.height(),
+        },
+    ) else {
+        return coarse;
+    };
+    let (w, h) = (f.width as usize, f.height as usize);
+    if w < 160 || h < 160 || f.orig_width <= 0 || f.orig_height <= 0 || f.bgra.len() != w * h * 4 {
+        return coarse;
+    }
+    let sx = |x: i32| -> usize { ((x - f.orig_left) * w as i32 / f.orig_width).clamp(0, w as i32 - 1) as usize };
+    let sy = |y: i32| -> usize { ((y - f.orig_top) * h as i32 / f.orig_height).clamp(0, h as i32 - 1) as usize };
+    let init_left = sx(coarse.left);
+    let init_top = sy(coarse.top);
+    let size = sx(coarse.right).saturating_sub(init_left).min(sy(coarse.bottom).saturating_sub(init_top));
+    if size < 160 || init_left + size > w || init_top + size > h {
+        return coarse;
+    }
+    let pixel = |x: usize, y: usize| -> [i32; 3] {
+        let off = 4 * (y * w + x);
+        [f.bgra[off] as i32, f.bgra[off + 1] as i32, f.bgra[off + 2] as i32]
+    };
+    let diff = |a: [i32; 3], b: [i32; 3]| -> i32 {
+        (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+    };
+    let snapped_top = snap_board_top(&pixel, &diff, w, h, init_left, init_top, size);
+    let step = (size / 8).max(1);
+    let dy = (step / 6).max(2);
+    let mut x_estimates = Vec::with_capacity(7);
+    for c in 1..8 {
+        let est = init_left + c * size / 8;
+        let lo = est.saturating_sub(step / 2).max(1);
+        let hi = (est + step / 2).min(w.saturating_sub(2));
+        let mut best_x = None;
+        for x in lo..=hi {
+            let mut votes = 0usize;
+            let mut total = 0i32;
+            for r in 0..8 {
+                let y = snapped_top + r * size / 8 + dy;
+                if y >= h { continue; }
+                let d = diff(pixel(x - 1, y), pixel(x + 1, y));
+                if d > 60 {
+                    votes += 1;
+                    total += d;
+                }
+            }
+            if votes >= 4 && best_x.is_none_or(|(pv, pt, _)| (votes, total) > (pv, pt)) {
+                best_x = Some((votes, total, x));
+            }
+        }
+        if let Some((_, _, x)) = best_x
+            && let Some(cand_left) = x.checked_sub(c * size / 8)
+            && cand_left + size <= w
+        {
+            x_estimates.push(cand_left);
+        }
+    }
+    let snapped_left = if x_estimates.is_empty() {
+        init_left
+    } else {
+        x_estimates.sort_unstable();
+        x_estimates[x_estimates.len() / 2]
+    };
+    let ux = |x: usize| f.orig_left + x as i32 * f.orig_width / w as i32;
+    let uy = |y: usize| f.orig_top + y as i32 * f.orig_height / h as i32;
+    Rect {
+        left: ux(snapped_left),
+        top: uy(snapped_top),
+        right: ux(snapped_left + size),
+        bottom: uy(snapped_top + size),
+    }
 }
 
 async fn observe_locked(
@@ -547,21 +718,31 @@ async fn observe_locked(
     let mut s=if reset {uia.reacquire_game().await?} else {uia.game_document().await?};
     ensure!(s.window.hwnd==hwnd && !s.is_excluded_window &&
         !cfg.is_app_excluded(&s.window.process_name,&s.window.title),"Chess window changed or private");
-    if chess_board_rect(&s).is_none() {
-        ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd),"Lost game focus");
-        let rect = if let Some(rect) = locked {
-            rect
-        } else {
+    let detected = chess_board_rect(&s);
+    match (detected, locked) {
+        (Some(uia_rect), Some(lock_rect)) if rects_close(uia_rect, lock_rect, 4) => {
+            if let Some(node) = s.nodes.iter_mut().find(|n| n.rect == uia_rect) {
+                node.rect = lock_rect;
+            }
+        }
+        (None, Some(lock_rect)) => {
+            ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd),"Lost game focus");
+            s.nodes.push(glide_uia::UiNode{role:"img".into(),automation_id:"local-grid".into(),rect:lock_rect,..Default::default()});
+        }
+        (None, None) => {
+            ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd),"Lost game focus");
             use glide_cursor::{capture_raw_bgra_frame,ScreenResolution,ScreenshotScope};
             let f=capture_raw_bgra_frame(ScreenResolution::P720,ScreenshotScope::Window)?;
             let (x,y,size)=checkerboard(&f.bgra,f.width as usize,f.height as usize)
                 .context("Show the entire 8 by 8 board in the foreground")?;
             let sx=|x:usize|f.orig_left+x as i32*f.orig_width/f.width as i32;
             let sy=|y:usize|f.orig_top+y as i32*f.orig_height/f.height as i32;
-            tracing::info!(bytes_captured=f.bgra.len(),"Local checkerboard detection");
-            Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)}
-        };
-        s.nodes.push(glide_uia::UiNode{role:"img".into(),automation_id:"local-grid".into(),rect,..Default::default()});
+            let coarse = Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)};
+            let refined = refine_board_rect_tight(coarse);
+            tracing::info!(bytes_captured=f.bgra.len(), ?coarse, ?refined, "Local checkerboard detection");
+            s.nodes.push(glide_uia::UiNode{role:"img".into(),automation_id:"local-grid".into(),rect:refined,..Default::default()});
+        }
+        (Some(_), _) => {}
     }
     Ok(s)
 }
@@ -1024,14 +1205,18 @@ impl Game {
                 && binding(&s)? == self.binding,
             "Chess document changed"
         );
-        if chess_board_rect(&s) != Some(self.rect) {
+        let needs_reacquire = match chess_board_rect(&s) {
+            Some(r) => !rects_close(r, self.rect, 4),
+            None => true,
+        };
+        if needs_reacquire {
             self.recoveries.take()?;
-            let r = chess_board_rect(&s).context("Board disappeared")?;
             tokio::time::sleep(Duration::from_millis(90)).await;
             self.guard()?;
             self.observations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let refreshed = observe(uia,&self.cfg,self.hwnd,true).await?;
+            let r = chess_board_rect(&refreshed).context("Board disappeared")?;
             let rebased_board = self.baseline.is_some()
                 && r.width() >= 160
                 && r.height() >= 160
@@ -1052,21 +1237,24 @@ impl Game {
                 "Could not reacquire board"
             );
             let old_rect = self.rect;
-            self.rect = r;
-            // Keep self.baseline untouched: BoardFrame is already in board-local
-            // coordinates, so overwriting it here would erase a pending move's delta.
+            if !rects_close(r, old_rect, 1) {
+                self.rect = r;
+                // CRITICAL: Never compare an `old` baseline against a shifted `r`.
+                // Re-anchor baseline at the new rect immediately.
+                self.baseline = BoardFrame::capture(&refreshed, self.rect);
+                tracing::warn!(
+                    layout_recoveries = 1,
+                    baseline_reanchored = self.baseline.is_some(),
+                    old_left = old_rect.left,
+                    old_top = old_rect.top,
+                    new_left = r.left,
+                    new_top = r.top,
+                    new_w = r.width(),
+                    new_h = r.height(),
+                    "board reacquired after genuine layout shift"
+                );
+            }
             s = refreshed;
-            tracing::info!(
-                layout_recoveries = 1,
-                baseline_preserved = self.baseline.is_some(),
-                old_left = old_rect.left,
-                old_top = old_rect.top,
-                new_left = r.left,
-                new_top = r.top,
-                new_w = r.width(),
-                new_h = r.height(),
-                "board reacquired"
-            );
         }
         self.guard()?;
         tracing::info!(
@@ -1135,7 +1323,7 @@ impl Game {
             let (candidate, count) = grid_replies(s, self.rect, expected, self.color, &grid);
             tracing::info!(occupancy_matches=count, occupied=grid.occupied.count_ones(), stalled,
                 "Chess occupancy fallback");
-            if let Some(mv) = candidate {
+            if let Some(mv) = candidate.filter(|_| own.is_none()) {
                 tracing::info!(
                     source = "occupancy",
                     reply = %display_san_move(expected, mv),
@@ -2028,8 +2216,8 @@ mod frame_tests {
             let all = changed_squares(&start, &both, side);
             assert_eq!(continuation(&start, &own, side, 0, None), None);
             assert_eq!(continuation(&start, &own, side, first | 1, None), Some(Progress::Own));
-            assert_eq!(continuation(&start, &own, side, all | 1, None), None);
-            assert_eq!(continuation(&start, &own, side, all, None), Some(Progress::Reply(reply)));
+            assert_eq!(continuation(&start, &own, side, all | 1, None), Some(Progress::Own));
+            assert_eq!(continuation(&start, &own, side, all, None), Some(Progress::Own));
             assert_eq!(continuation(&start, &own, side, all, Some(&own)), Some(Progress::Reply(reply)));
             assert_eq!(continuation(&start, &own, side, 0, Some(&own)), Some(Progress::Own));
             assert_eq!(continuation(&own, &own, side, 1, None), None);
@@ -2185,5 +2373,86 @@ mod frame_tests {
         let mut after = b.clone();
         after.play_unchecked(parse_san_move(&b, "exd5").unwrap());
         assert_eq!(changed_squares(&b, &after, Color::White).count_ones(), 2);
+    }
+
+    #[test]
+    fn changes_ignores_occupied_square_highlight_but_detects_capture() {
+        let make_frame = |bg: [i16; 3], sq: usize, piece: Option<[i16; 3]>| -> BoardFrame {
+            let mut pixels = vec![bg; 64 * 256];
+            if let Some(pcol) = piece {
+                for r in 4..12 {
+                    for c in 4..12 {
+                        pixels[sq * 256 + r * 16 + c] = pcol;
+                    }
+                }
+            }
+            BoardFrame(pixels)
+        };
+        let normal_bg = [180, 210, 210];
+        let yellow_hl = [80, 235, 245];
+        let black_piece = [35, 35, 35];
+        let white_piece = [245, 245, 245];
+
+        // Occupied square (e7): clearing yellow highlight must NOT register as changed.
+        let before_hl = make_frame(yellow_hl, 12, Some(black_piece));
+        let after_clear = make_frame(normal_bg, 12, Some(black_piece));
+        assert_eq!(before_hl.changes(&after_clear), 0);
+
+        // Empty square (f8): clearing yellow highlight must NOT register as changed.
+        let empty_hl = make_frame(yellow_hl, 5, None);
+        let empty_clear = make_frame(normal_bg, 5, None);
+        assert_eq!(empty_hl.changes(&empty_clear), 0);
+
+        // Piece-for-piece capture (f6): white bishop replaced by black bishop MUST trigger.
+        let white_on_f6 = make_frame(normal_bg, 21, Some(white_piece));
+        let black_on_f6 = make_frame(yellow_hl, 21, Some(black_piece));
+        assert_eq!(white_on_f6.changes(&black_on_f6), 1u64 << 21);
+    }
+
+    #[test]
+    fn continuation_checkpoints_own_move_instead_of_deadlocking_on_bxf6() {
+        let before: Board = "rnbqk2r/ppp1bppp/5n2/3p2B1/3P4/5N2/PPP1PPPP/RN1QKB1R w KQkq - 2 4"
+            .parse()
+            .unwrap();
+        let bxf6 = parse_san_move(&before, "Bxf6").unwrap();
+        let mut expected = before.clone();
+        expected.play_unchecked(bxf6);
+        let own_mask = changed_squares(&before, &expected, Color::White);
+
+        let leaked_hl = changed_squares(
+            &"rnbqk2r/ppp1bppp/5n2/3p2B1/3P4/5N2/PPP1PPPP/RN1QKB1R w KQkq - 2 4"
+                .parse()
+                .unwrap(),
+            &"rnbqkb1r/ppp2ppp/5n2/3p2B1/3P4/5N2/PPP1PPPP/RN1QKB1R w KQkq - 2 4"
+                .parse()
+                .unwrap(),
+            Color::White,
+        );
+        let dirty_mask = own_mask | leaked_hl;
+
+        // Must checkpoint Progress::Own instead of deadlocking or jumping 2 plies.
+        assert_eq!(
+            continuation(&before, &expected, Color::White, dirty_mask, None),
+            Some(Progress::Own)
+        );
+
+        // After baseline updates to `expected`, Black's real ...Bxf6 produces clean 2-sq delta.
+        let reply_bxf6 = parse_san_move(&expected, "Bxf6").unwrap();
+        let mut after_reply = expected.clone();
+        after_reply.play_unchecked(reply_bxf6);
+        let reply_mask = changed_squares(&expected, &after_reply, Color::White);
+        assert_eq!(
+            continuation(&expected, &expected, Color::White, reply_mask, None),
+            Some(Progress::Reply(reply_bxf6))
+        );
+    }
+
+    #[test]
+    fn rects_close_filters_minor_jitter_but_flags_real_move() {
+        let base = Rect { left: 280, top: 183, right: 1208, bottom: 1112 };
+        let jitter = Rect { left: 280, top: 185, right: 1208, bottom: 1114 };
+        let real_shift = Rect { left: 280, top: 240, right: 1208, bottom: 1169 };
+        assert!(rects_close(base, jitter, 4));
+        assert!(!rects_close(base, real_shift, 4));
     }
 }

@@ -98,38 +98,127 @@ struct Grid {
     side: Option<Color>,
 }
 
-fn read_grid(page: &UiSnapshot, r: Rect) -> Option<Grid> {
-    use glide_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
+fn board_crop(page: &UiSnapshot, r: Rect) -> Option<glide_cursor::RawBgraFrame> {
+    use glide_cursor::{ScreenResolution, ScreenshotScope, capture_raw_bgra_frame};
     if page.is_excluded_window || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
         return None;
     }
-    let capture = || {
-        let f = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Region {
-            left:r.left, top:r.top, width:r.width(), height:r.height(),
-        }).ok()?;
-        if (f.orig_left,f.orig_top,f.orig_width,f.orig_height)!=(r.left,r.top,r.width(),r.height())
-            || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
+    let f = capture_raw_bgra_frame(
+        ScreenResolution::P480,
+        ScreenshotScope::Region {
+            left: r.left,
+            top: r.top,
+            width: r.width(),
+            height: r.height(),
+        },
+    )
+    .ok()?;
+    if (f.orig_left, f.orig_top, f.orig_width, f.orig_height) != (r.left, r.top, r.width(), r.height())
+        || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd
+    {
+        return None;
+    }
+    tracing::info!(bytes_captured = f.bgra.len(), "local chess crop");
+    Some(f)
+}
+
+// Sample in board coordinates so static background texture cancels out.
+struct BoardFrame(Vec<[i16; 3]>);
+
+impl BoardFrame {
+    fn capture(page: &UiSnapshot, rect: Rect) -> Option<Self> {
+        let f = board_crop(page, rect)?;
+        Self::from_crop(&f)
+    }
+
+    fn from_crop(f: &glide_cursor::RawBgraFrame) -> Option<Self> {
+        let (w, h) = (f.width as usize, f.height as usize);
+        if w < 160 || h < 160 || f.bgra.len() != w * h * 4 {
             return None;
         }
-        tracing::info!(bytes_captured=f.bgra.len(),"local chess crop");
-        Some(f)
-    };
-    let f = capture()?;
+        let mut pixels = Vec::with_capacity(64 * 256);
+        for cell in 0..64 {
+            for i in 0..256 {
+                let x = (cell % 8 * 24 + 4 + i % 16) * w / 192;
+                let y = (cell / 8 * 24 + 4 + i / 16) * h / 192;
+                let p = &f.bgra[4 * (y * w + x)..];
+                pixels.push([p[0] as i16, p[1] as i16, p[2] as i16]);
+            }
+        }
+        Some(Self(pixels))
+    }
+
+    // Count changes to local detail, ignoring uniform last-move tints.
+    // Compare channels independently so equal-luminance pieces still register.
+    fn changes(&self, next: &Self) -> u64 {
+        let mut mask = 0;
+        for (cell, (a, b)) in self.0.chunks_exact(256).zip(next.0.chunks_exact(256)).enumerate() {
+            let mut changed = 0;
+            for i in 0..256 {
+                if i % 16 >= 14 || i / 16 >= 14 {
+                    continue;
+                }
+                if [i + 2, i + 32].into_iter().any(|j| {
+                    (0..3).any(|c| {
+                        let old = a[i][c] - a[j][c];
+                        let new = b[i][c] - b[j][c];
+                        (old - new).abs() >= 8
+                            && (old.signum() != new.signum() || old.abs().min(new.abs()) < 8)
+                    })
+                }) {
+                    changed += 1;
+                    if changed >= 12 {
+                        mask |= 1u64 << cell;
+                        break;
+                    }
+                }
+            }
+        }
+        mask
+    }
+}
+
+fn changed_squares(before: &Board, after: &Board, side: Color) -> u64 {
+    // Include captures where the destination stays occupied.
+    let mut mask = 0;
+    for color in [Color::Black, Color::White] {
+        mask |= before.colors(color).0 ^ after.colors(color).0;
+    }
+    for piece in cozy_chess::Piece::ALL {
+        mask |= before.pieces(piece).0 ^ after.pieces(piece).0;
+    }
+    if side == Color::White {
+        mask.swap_bytes()
+    } else {
+        mask.reverse_bits().swap_bytes()
+    }
+}
+
+fn log_count(grid: &Grid, rect: Rect) {
+    let occupied_count = grid.occupied.count_ones();
+    if !(2..=32).contains(&occupied_count) {
+        tracing::warn!(occupied_count, ?rect, "Unreliable single-frame chess occupancy");
+    }
+}
+
+fn read_grid(page: &UiSnapshot, r: Rect) -> Option<Grid> {
+    let f = board_crop(page,r)?;
     let sampled = Instant::now();
     let (w, h) = (f.width as usize, f.height as usize);
     let (grid, marginal) = scan_grid(&f.bgra, w, h)?;
+    log_count(&grid,r);
     if marginal == 0 {
         return Some(grid);
     }
     // Only borderline crops need another observation. Keep the usual single capture.
     // Give the compositor one refresh before comparing otherwise identical crops.
     std::thread::sleep(Duration::from_millis(17).saturating_sub(sampled.elapsed()));
-    let next = capture()?;
+    let next = board_crop(page,r)?;
     if next.width != f.width || next.height != f.height || next.bgra.len() != f.bgra.len()
         || !settled(&f.bgra, &next.bgra, w, h, marginal) {
         return None;
     }
-    classify_grid(&next.bgra, w, h).filter(|next| next.occupied == grid.occupied)
+    classify_grid(&next.bgra, w, h).inspect(|g| log_count(g,r)).filter(|next| next.occupied == grid.occupied)
 }
 
 fn settled(a: &[u8], b: &[u8], w: usize, h: usize, mut marginal: u64) -> bool {
@@ -238,13 +327,17 @@ fn opening_side(page:&UiSnapshot,r:Rect)->Option<Color>{
 }
 
 fn unique_reply(board:&Board, side:Color, grid:&Grid)->Option<Move>{
+    unique_matching_reply(board, |next| matches_grid(next,side,grid))
+}
+
+fn unique_matching_reply(board:&Board, matches:impl Fn(&Board)->bool)->Option<Move>{
     let mut found=None;
     let mut ambiguous=false;
     board.generate_moves(|list|{
         for mv in list {
             let mut next=board.clone();
             next.play_unchecked(mv);
-            if matches_grid(&next,side,grid) {
+            if matches(&next) {
                 if found.replace(mv).is_some(){ambiguous=true;return true}
             }
         }
@@ -359,7 +452,7 @@ fn read_fen(text:&str)->Result<(Board,Color)>{
 pub(crate) struct BoardRead {
     binding:Binding,
     rect:Rect,
-    grid:Grid,
+    frame: BoardFrame,
     epoch:u64,
     generation:u64,
 }
@@ -374,14 +467,18 @@ impl BoardRead {
         let rect=chess_board_rect(&page).context("Board moved")?;
         ensure!(active(&page) && !hub.is_cancelled() && !hub.is_paused(),"Game no longer active");
         uia.game_target(&page,rect.center(),false).await?;
-        let grid=read_grid(&page,rect).context("Wait for the pieces to settle")?;
-        ensure!((2..=32).contains(&grid.occupied.count_ones()),"No readable chess pieces");
+        let crop = board_crop(&page,rect).context("Board crop unavailable")?;
+        // Occupancy is diagnostic only. The provider reads piece identities from the crop.
+        if let Some(grid) = classify_grid(&crop.bgra,crop.width as usize,crop.height as usize) {
+            log_count(&grid,rect);
+        }
+        let frame = BoardFrame::from_crop(&crop).context("Invalid board dimensions")?;
         let shot=glide_cursor::capture_screenshot(glide_cursor::ScreenResolution::P720,
             glide_cursor::ScreenshotScope::Region{left:rect.left,top:rect.top,width:rect.width(),height:rect.height()},&[])?;
         ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd)
             && (shot.orig_left,shot.orig_top,shot.orig_width,shot.orig_height)==(rect.left,rect.top,rect.width(),rect.height())
             && epoch==hub.cancel_epoch() && generation==hub.intent_generation(),"Game changed before recognition");
-        Ok((Self{binding,rect,grid,epoch,generation},shot.base64_data))
+        Ok((Self{binding,rect,frame,epoch,generation},shot.base64_data))
     }
 
     pub async fn attach(self,text:&str,uia:&glide_uia::UiaEngine,hub:&SteeringHub,
@@ -391,11 +488,12 @@ impl BoardRead {
         ensure!(self.epoch==hub.cancel_epoch() && self.generation==hub.intent_generation()
             && !hub.is_cancelled() && !hub.is_paused() && active(&page)
             && binding(&page)?==self.binding && chess_board_rect(&page)==Some(self.rect),"Game changed during recognition");
-        let now=read_grid(&page,self.rect).context("Board obscured")?;
-        ensure!(self.grid.occupied==now.occupied && matches_grid(&board,color,&now)
+        uia.game_target(&page,self.rect.center(),false).await?;
+        let now = BoardFrame::capture(&page,self.rect).context("Board obscured")?;
+        ensure!(self.frame.changes(&now)==0
             && orientation(&page,self.rect,&board,Some(color))?==color,"Recognized position disagrees with the board");
         let history=vec![board.hash()];
-        Game::build(&page,hub,signal,cfg,self.binding,self.rect,board,Vec::new(),history,color,true)
+        Game::build(&page,hub,signal,cfg,self.binding,self.rect,board,Vec::new(),history,color,true,Some(now))
     }
 }
 
@@ -582,6 +680,7 @@ pub(crate) struct Game {
     history: Vec<u64>,
     rect: Rect,
     imported: bool,
+    baseline: Option<BoardFrame>,
 }
 
 fn full_history(page:&UiSnapshot)->Option<(Board,Vec<String>,Vec<u64>)>{
@@ -689,7 +788,8 @@ impl Game {
                 if let Ok(color)=orientation(&page,rect,&board,known) {
                     if matches_grid(&board,color,&grid) {
                         let history=vec![board.hash()];
-                        return Self::build(&page,hub,signal,cfg,binding,rect,board,Vec::new(),history,color,true);
+                        let frame = BoardFrame::capture(&page,rect).context("Board obscured")?;
+                        return Self::build(&page,hub,signal,cfg,binding,rect,board,Vec::new(),history,color,true,Some(frame));
                     }
                 }
             }
@@ -697,14 +797,15 @@ impl Game {
         let complete=full_history(&page);
         let (board, moves, history) = complete.ok_or(MissingPosition)?;
         let color=verified_side(&page,rect,&board).map_err(|_|MissingPosition)?;
-        Self::build(&page,hub,signal,cfg,binding,rect,board,moves,history,color,false)
+        let frame = if has_rows(&page) { None } else { Some(BoardFrame::capture(&page,rect).context("Board obscured")?) };
+        Self::build(&page,hub,signal,cfg,binding,rect,board,moves,history,color,false,frame)
     }
 
     fn build(page:&UiSnapshot,hub:&SteeringHub,signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig,
-        binding:Binding,rect:Rect,board:Board,moves:Vec<String>,history:Vec<u64>,color:Color,imported:bool)->Result<Self>{
+        binding:Binding,rect:Rect,board:Board,moves:Vec<String>,history:Vec<u64>,color:Color,imported:bool,baseline:Option<BoardFrame>)->Result<Self>{
         tracing::info!(plies=moves.len(),source=if imported {"position"} else if has_rows(page) {"moves"} else {"opening"},?color,"Local chess position acquired");
         Ok(Self {
-            imported,
+            imported, baseline,
             recoveries:Default::default(),
             observations: std::sync::atomic::AtomicUsize::new(1),
             gate: GameGate::new(Category::TurnBased,&page, hub),
@@ -797,9 +898,9 @@ impl Game {
     }
     fn update(&self, s: &UiSnapshot) -> Option<(Board, Vec<String>, Vec<u64>)> {
         let t = Instant::now();
-        if self.imported {
+        if let Some(frame) = self.baseline.as_ref().filter(|_| self.imported || !has_rows(s)) {
             let r=chess_board_rect(s)?;
-            return matches_grid(&self.board,self.color,&read_grid(s,r)?)
+            return (frame.changes(&BoardFrame::capture(s,r)?) == 0)
                 .then(||(self.board.clone(),self.moves.clone(),self.history.clone()));
         }
         let moves = parse_history(
@@ -829,9 +930,10 @@ impl Game {
         Some((b, moves, h))
     }
     fn visual_progress(&self,s:&UiSnapshot,own:Option<Move>,expected:&Board)
-        -> Option<(Board,Vec<String>,Vec<u64>)> {
+        -> Option<((Board,Vec<String>,Vec<u64>),BoardFrame)> {
         if !self.imported && has_rows(s) {return None}
-        let grid=read_grid(s,self.rect)?;
+        let frame = BoardFrame::capture(s,self.rect)?;
+        let delta = self.baseline.as_ref().map(|base|base.changes(&frame));
         let mut moves=self.moves.clone();
         let mut history=self.history.clone();
         let mut board=expected.clone();
@@ -839,13 +941,18 @@ impl Game {
             moves.push(self.label(mv));
             history.push(board.hash());
         }
-        if !matches_grid(&board,self.color,&grid) {
-            let reply=unique_reply(&board,self.color,&grid)?;
+        let grid = if delta.is_none() {Some(read_grid(s,self.rect)?)} else {None};
+        let agrees = |b: &Board| match delta {
+            Some(mask) => changed_squares(&self.board,b,self.color)==mask,
+            None => grid.as_ref().is_some_and(|g|matches_grid(b,self.color,g)),
+        };
+        if !agrees(&board) {
+            let reply=unique_matching_reply(&board,agrees)?;
             moves.push(display_san_move(&board,reply).to_string());
             board.play_unchecked(reply);
             history.push(board.hash());
         }
-        Some((board,moves,history))
+        Some(((board,moves,history),frame))
     }
     async fn recover(&mut self,uia:&glide_uia::UiaEngine,s:&UiSnapshot)->Result<UiSnapshot>{
         self.recoveries.take()?;
@@ -857,6 +964,7 @@ impl Game {
         let (board,moves,history)=full_history(&fresh).context("recovery.incomplete_replay")?;
         ensure!(moves==first && active(&fresh) && verified_side(&fresh,self.rect,&board)?==self.color,"recovery.unstable");
         self.imported=false;
+        self.baseline=None;
         self.table=Arc::new(parking_lot::Mutex::new(Search::new()));
         self.predicted=None;
         (self.board,self.moves,self.history)=(board,moves,history);
@@ -989,11 +1097,16 @@ impl Game {
             }
             let mut progress=if self.imported {None} else {self.update(&s)};
             if progress.as_ref().is_none_or(|(_,m,_)|m.len()<=self.moves.len()) && (self.imported || !has_rows(&s)) {
-                if let Some(candidate)=self.visual_progress(&s,mv,&expected) {
+                if let Some((candidate,frame))=self.visual_progress(&s,mv,&expected) {
                     // A transient animation cannot authorize a second move.
                     tokio::time::sleep(Duration::from_millis(55)).await;
                     self.guard()?;
-                    if read_grid(&s,self.rect).is_some_and(|g|matches_grid(&candidate.0,self.color,&g)){
+                    if let Some(stable) = BoardFrame::capture(&s,self.rect)
+                        .filter(|next| frame.changes(next)==0 && self.baseline.as_ref().is_none_or(|base|
+                            base.changes(next)==changed_squares(&self.board,&candidate.0,self.color))) {
+                        if candidate.1.len() == required + 1 && candidate.0.side_to_move()==self.color {
+                            self.baseline=Some(stable);
+                        }
                         progress=Some(candidate);
                     }
                 }
@@ -1581,5 +1694,94 @@ mod game_observation_tests {
         s.nodes = ["Notes off", "Mistakes 0/3", "Row 1 Column 1"].map(|name|
             glide_uia::UiNode { name: name.into(), ..Default::default() }).into();
         assert_eq!(route("do this puzzle",Some(&s)),Route::Puzzle);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn textured_and_flat_boards_use_move_deltas_in_both_orientations() {
+        let board = Board::default();
+        let mv = parse_san_move(&board, "e4").unwrap();
+        let mut after = board.clone();
+        after.play_unchecked(mv);
+        for side in [Color::White, Color::Black] {
+            let cells: [usize; 2] = if side == Color::White { [52, 36] } else { [11, 27] };
+            for textured in [true, false] {
+                let pixels = (0i32..64 * 256)
+                    .map(|i| {
+                        let tone = if textured { 90 + (i % 7) * 7 } else { 100 };
+                        [tone as i16; 3]
+                    })
+                    .collect::<Vec<_>>();
+                let mut a = BoardFrame(pixels.clone());
+                let mut b = BoardFrame(pixels);
+                // Same luminance, different channels. A uniform tint elsewhere is irrelevant.
+                for (frame, cell) in [(&mut a, cells[0]), (&mut b, cells[1])] {
+                    for y in 3..13 {
+                        for x in 5..11 {
+                            let p = &mut frame.0[cell * 256 + y * 16 + x];
+                            p[0] += 20;
+                            p[2] -= 20;
+                        }
+                    }
+                }
+                for p in &mut b.0[..256] {
+                    p[1] += 40;
+                }
+                let mask = a.changes(&b);
+                assert_eq!(mask, changed_squares(&board, &after, side));
+                assert_eq!(
+                    unique_matching_reply(&board, |next| changed_squares(&board, next, side) == mask),
+                    Some(mv)
+                );
+                assert_eq!(a.changes(&a), 0);
+                assert!(
+                    unique_matching_reply(&board, |next| changed_squares(&board, next, side)
+                        == (mask | 1))
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_occupancy_is_diagnostic_only() {
+        for texture in [false, true] {
+            let mut crop = glide_cursor::RawBgraFrame {
+                bgra: vec![0; 192 * 192 * 4],
+                width: 192,
+                height: 192,
+                orig_left: 0,
+                orig_top: 0,
+                orig_width: 192,
+                orig_height: 192,
+            };
+            if texture {
+                for (i, p) in crop.bgra.chunks_exact_mut(4).enumerate() {
+                    if i % 4 < 2 {
+                        p.fill(255);
+                    }
+                }
+            }
+            let grid = classify_grid(&crop.bgra, 192, 192).unwrap();
+            assert_eq!(grid.occupied.count_ones(), if texture { 64 } else { 0 });
+            let frame = BoardFrame::from_crop(&crop).unwrap();
+            assert_eq!(frame.changes(&frame), 0);
+        }
+    }
+
+    #[test]
+    fn capture_changes_destination_even_when_still_occupied() {
+        let mut b = Board::default();
+        for san in ["e4", "d5"] {
+            let mv = parse_san_move(&b, san).unwrap();
+            b.play_unchecked(mv);
+        }
+        let mut after = b.clone();
+        after.play_unchecked(parse_san_move(&b, "exd5").unwrap());
+        assert_eq!(changed_squares(&b, &after, Color::White).count_ones(), 2);
     }
 }

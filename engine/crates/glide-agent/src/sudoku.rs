@@ -127,6 +127,118 @@ struct Puzzle {
     selected: usize,
     mistakes: u8,
 }
+// Chromium may expose a label, toggle and value as different UIA siblings.
+// Only associate nearby, unambiguous state tokens with a named control.
+fn puzzle_status(s: &UiSnapshot) -> Result<u8> {
+    let mut notes = None;
+    let mut mistakes = None;
+    let mut conflict = false;
+    let mut labels = Vec::<String>::new();
+    for (i, label) in s.nodes.iter().enumerate() {
+        let name = label.name.trim().to_ascii_lowercase();
+        let key = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        if !matches!(key, "notes" | "mistakes") {
+            continue;
+        }
+        let previous = i
+            .checked_sub(1)
+            .filter(|_| key == "mistakes")
+            .and_then(|j| s.nodes.get(j))
+            .filter(|n| n.name.trim().starts_with(|c: char| c.is_ascii_digit()) && n.name.contains('/'));
+        for (offset, n) in std::iter::once(label)
+            .chain(previous)
+            .chain(s.nodes[i + 1..].iter().take(3))
+            .enumerate()
+        {
+            let raw = n.name.trim();
+            let lower = raw.to_ascii_lowercase();
+            let text = if offset == 0 {
+                lower[key.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+            } else {
+                if matches!(n.role.as_str(), "edit" | "doc" | "history") {
+                    break;
+                }
+                if lower.starts_with("notes") || lower.starts_with("mistakes") {
+                    break;
+                }
+                if !label.rect.is_empty() && !n.rect.is_empty() {
+                    let gap = label.rect.height().max(n.rect.height()).max(1);
+                    if n.rect.left > label.rect.right + 4 * gap
+                        || n.rect.right < label.rect.left - 4 * gap
+                        || n.rect.top > label.rect.bottom + gap
+                        || n.rect.bottom < label.rect.top - gap
+                    {
+                        break;
+                    }
+                }
+                lower.as_str()
+            };
+            if offset > 0
+                && key == "notes"
+                && !text.is_empty()
+                && !matches!(text, "on" | "off" | "checked" | "unchecked" | "true" | "false")
+                && !text.starts_with("aria-pressed")
+            {
+                if text.len() <= 16 {
+                    labels.push(raw.to_owned());
+                }
+                break;
+            }
+            let mut matched = false;
+            for field in [Some(text), n.state.as_deref(), n.value.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let value = field.trim().to_ascii_lowercase();
+                if key == "notes" {
+                    let normalized = value.replace(['=', ':', '"'], " ");
+                    let mode = normalized.split_whitespace().collect::<Vec<_>>();
+                    let state = match mode.as_slice() {
+                        ["off" | "unchecked" | "false"] | ["aria-pressed" | "pressed", "false"] => false,
+                        ["on" | "checked" | "true" | "pressed"]
+                        | ["aria-pressed" | "pressed", "true"] => true,
+                        _ => continue,
+                    };
+                    conflict |= notes.replace(state).is_some_and(|old| old != state);
+                } else {
+                    let (current, max) = value
+                        .split_once('/')
+                        .map_or((value.as_str(), None), |(a, b)| (a, Some(b.trim())));
+                    if offset != 0 && max.is_none() {
+                        continue;
+                    }
+                    let Ok(count) = current.trim().parse::<u8>() else {
+                        continue;
+                    };
+                    if max.is_some_and(|m| {
+                        m.parse::<u8>().map_or(true, |limit| limit == 0 || count > limit)
+                    }) {
+                        continue;
+                    }
+                    conflict |= mistakes.replace(count).is_some_and(|old| old != count);
+                }
+                matched = true;
+                labels.push(field.chars().take(48).collect::<String>());
+            }
+            if offset == 0
+                || matched
+                || (raw.len() <= 16 && !matches!(n.role.as_str(), "edit" | "doc" | "history"))
+            {
+                labels.push(raw.chars().take(48).collect());
+            }
+            if matched {
+                break;
+            }
+        }
+    }
+    if notes != Some(false) || mistakes.is_none() || conflict {
+        tracing::warn!(?labels, ?notes, ?mistakes, conflict, "Unverified Sudoku controls");
+    }
+    ensure!(!conflict, "Conflicting puzzle controls");
+    ensure!(notes == Some(false), "Turn off notes and verify the mode");
+    mistakes.context("Mistake count unavailable")
+}
+
 impl Puzzle {
     fn read(s: &UiSnapshot) -> Result<(Self, [glide_uia::Rect; 81])> {
         let root = s
@@ -144,26 +256,12 @@ impl Puzzle {
         let mut digits = [0; 81];
         let mut seen = [false; 81];
         let mut selected = None;
-        let mut mistakes = None;
-        let mut notes = None;
         for n in &s.nodes {
             let name = n.name.to_ascii_lowercase();
             ensure!(
                 !n.is_protected && n.dialog_title.is_none() && n.role != "win",
                 "Overlay or private field"
             );
-            if name.starts_with("notes") {
-                notes = match (name.as_str(), n.state.as_deref()) {
-                    ("notes off", _) | ("notes", Some("unchecked")) => Some(false),
-                    _ => Some(true),
-                };
-            }
-            if name.starts_with("mistakes") {
-                mistakes = name
-                    .split(|c: char| !c.is_ascii_digit())
-                    .find(|s| !s.is_empty())
-                    .and_then(|v| v.parse().ok());
-            }
             let tokens = name
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|s| !s.is_empty())
@@ -202,8 +300,8 @@ impl Puzzle {
                 ensure!(selected.replace(i).is_none(), "Multiple focused cells");
             }
         }
+        let mistakes = puzzle_status(s)?;
         if !seen.contains(&true){
-            ensure!(notes==Some(false)&&mistakes.is_some(),"Verify notes off and the mistake counter");
             let (d,f,index,boxes)=canvas::read(s)?;
             digits=d;fixed=f;selected=Some(index);rects=boxes;
             seen.fill(true);
@@ -212,7 +310,6 @@ impl Puzzle {
             seen.iter().all(|v| *v),
             "Need 81 accessible cells; no blind clicks"
         );
-        ensure!(notes == Some(false), "Turn off notes and verify the mode");
         if digits.contains(&255) {
             recover_digits(s, &rects, &mut digits)?;
             for i in 0..81 {
@@ -227,7 +324,7 @@ impl Puzzle {
                 digits,
                 fixed,
                 selected: selected.context("Focus a grid cell")?,
-                mistakes: mistakes.context("Mistake count unavailable")?,
+                mistakes,
             },
             rects,
         ))
@@ -513,4 +610,55 @@ fn accessible_grid_checks_focus_notes_and_clues() {
     s.nodes[1].name = "Notes off".into();
     s.nodes[4].has_focus = false;
     assert!(Puzzle::read(&s).is_err());
+}
+
+#[test]
+fn split_status_reaches_canvas_without_bypassing_focus() {
+    use glide_uia::UiNode;
+    let mut s = UiSnapshot::default();
+    s.nodes.push(UiNode {
+        role: "doc".into(),
+        id: "page-1".into(),
+        value: Some("native://1".into()),
+        ..Default::default()
+    });
+    for label in ["Notes", "OFF", "Mistakes", "0/3"] {
+        s.nodes.push(UiNode {
+            name: label.into(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(puzzle_status(&s).unwrap(), 0);
+    // The first guard inside canvas::read requires a focused board.
+    assert_eq!(
+        Puzzle::read(&s).err().unwrap().to_string(),
+        "Focus the Sudoku canvas"
+    );
+    s.nodes[2].name = "ON".into();
+    assert!(
+        Puzzle::read(&s)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Turn off notes")
+    );
+    s.nodes[2].name.clear();
+    s.nodes[2].state = Some("aria-pressed=false".into());
+    s.nodes[4].name.clear();
+    s.nodes[4].value = Some("2 / 3".into());
+    assert_eq!(puzzle_status(&s).unwrap(), 2);
+    s.nodes[2].state = Some("aria-pressed=true".into());
+    assert!(puzzle_status(&s).is_err());
+    s.nodes[2].state = None;
+    assert!(puzzle_status(&s).is_err());
+    s.nodes[1].state = Some("unchecked".into());
+    s.nodes[4].value = None;
+    assert!(puzzle_status(&s).is_err());
+    s.nodes[4].name = "1/3".into();
+    s.nodes.swap(3, 4);
+    assert_eq!(puzzle_status(&s).unwrap(), 1);
+    s.nodes[1].state = None;
+    s.nodes[2].name = "Other option".into();
+    s.nodes[2].state = Some("unchecked".into());
+    assert!(puzzle_status(&s).is_err());
 }

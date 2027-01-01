@@ -837,6 +837,41 @@ fn exposed_position(s:&UiSnapshot)->Option<Board>{
     })
 }
 
+fn infer_castling_if_missing(board: Board) -> Board {
+    use cozy_chess::{Piece, Square};
+    let has_any = |c: Color| {
+        let r = board.castle_rights(c);
+        r.short.is_some() || r.long.is_some()
+    };
+    if has_any(Color::White) || has_any(Color::Black) {
+        return board;
+    }
+    let has_rook = |sq: Square, c: Color| {
+        board.piece_on(sq) == Some(Piece::Rook) && board.color_on(sq) == Some(c)
+    };
+    let mut rights = String::new();
+    if board.king(Color::White) == Square::E1 {
+        if has_rook(Square::H1, Color::White) { rights.push('K'); }
+        if has_rook(Square::A1, Color::White) { rights.push('Q'); }
+    }
+    if board.king(Color::Black) == Square::E8 {
+        if has_rook(Square::H8, Color::Black) { rights.push('k'); }
+        if has_rook(Square::A8, Color::Black) { rights.push('q'); }
+    }
+    if rights.is_empty() {
+        return board;
+    }
+    let fen = board.to_string();
+    let mut parts: Vec<&str> = fen.split_whitespace().collect();
+    if parts.len() == 6 && parts[2] == "-" {
+        parts[2] = &rights;
+        if let Ok(updated) = parts.join(" ").parse::<Board>() {
+            return updated;
+        }
+    }
+    board
+}
+
 fn read_fen(text:&str)->Result<(Board,Color)>{
     let mut parts=text.trim().split_whitespace();
     let side=match parts.next(){
@@ -884,7 +919,8 @@ impl BoardRead {
 
     pub async fn attach(self,text:&str,uia:&glide_uia::UiaEngine,hub:&SteeringHub,
         signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig)->Result<Game>{
-        let (board,color)=read_fen(text)?;
+        let (raw_board,color)=read_fen(text)?;
+        let board=infer_castling_if_missing(raw_board);
         let page=observe(uia,cfg,self.binding.hwnd,true).await?;
         ensure!(self.epoch==hub.cancel_epoch() && self.generation==hub.intent_generation()
             && !hub.is_cancelled() && !hub.is_paused() && active(&page)
@@ -2620,5 +2656,19 @@ mod frame_tests {
         let real_shift = Rect { left: 280, top: 240, right: 1208, bottom: 1169 };
         assert!(rects_close(base, jitter, 4));
         assert!(!rects_close(base, real_shift, 4));
+    }
+
+    #[test]
+    fn inferred_castling_recognizes_opponent_oo_from_black_perspective() {
+        let imported: Board = "rnb1kbnr/pp1p1ppp/5q2/2p1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - c6 0 3"
+            .parse()
+            .unwrap();
+        let board = infer_castling_if_missing(imported);
+        let oo = parse_san_move(&board, "O-O").unwrap();
+        let mut after = board.clone();
+        after.play_unchecked(oo);
+        let mask = changed_squares(&board, &after, Color::Black);
+        assert_eq!(mask, 0x0f);
+        assert_eq!(continuation(&board, &board, Color::Black, mask, None), Some(Progress::Reply(oo)));
     }
 }

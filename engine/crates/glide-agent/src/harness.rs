@@ -3544,6 +3544,13 @@ impl AgentHarness {
             let mut streamed_batch_reports: Vec<String> = Vec::new();
             let mut last_streamed_sig: Option<String> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
+            // Paint strokes, fills and palette clicks can be undone, so a drawing plan runs
+            // while it is still arriving instead of after it.
+            let paint_window = last_snap.as_ref()
+                .filter(|s| input.is_final && !reviewing_paint && s.window.is_foreground
+                    && s.window.process_name.eq_ignore_ascii_case("mspaint.exe")
+                    && (drawing_request(&input.text) || drawing_follow_up(&input.text)))
+                .map(|s| s.window.rect);
             let mut streamed_in_turn = 0usize;
             let mut stream_order_held = false;
             #[cfg(target_os = "linux")]
@@ -3602,15 +3609,17 @@ impl AgentHarness {
                             && !self.hub.is_paused() && steer_rx.is_empty();
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
+                        let paint_step = paint_window.is_some_and(|w| plain_paint_step(&s_act.step, w, paper));
+                        let chain_limit = if paint_step { MAX_PAINT_CHAIN } else { MAX_STREAMED_CHAIN };
                         if s_act.is_consequential
-                            || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || streamed_in_turn >= chain_limit
                             || crate::plan_guard::blocks_click_for_highlight_goal(
                                 &input.text,
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
                             .is_some()
-                            || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
+                            || !game_direction && !paint_step && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
@@ -3634,7 +3643,9 @@ impl AgentHarness {
                             }
                         }
                         let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
-                        if !game_direction && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
+                        // A repeated palette or canvas click is part of the picture, and skipping
+                        // it here would run it after the steps that follow.
+                        if !game_direction && !paint_step && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -3737,7 +3748,7 @@ impl AgentHarness {
                                     &s_act.step.args,
                                     last_snap.as_ref(),
                                     &cfg,
-                                    !game_direction,
+                                    !game_direction && !paint_step,
                                     Some(self.hub.clone()),
                                     #[cfg(target_os = "linux")]
                                     game_direction,
@@ -3796,6 +3807,18 @@ impl AgentHarness {
                                 }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
+                                if paint_step {
+                                    // The picture still gets its visual check, and clicks keep
+                                    // the short pause a buffered step would have.
+                                    if matches!(exec.tool.as_str(), "draw_strokes" | "drag")
+                                        && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                    {
+                                        needs_visual_verify = true;
+                                    }
+                                    if needs_input_settle(true, &exec.tool) {
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                    }
+                                }
                                 if let Some(s) = exec.new_snapshot {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
@@ -8560,6 +8583,34 @@ fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
 
 fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {
     !(static_canvas && matches!(tool, "drag" | "draw_strokes"))
+}
+
+/// The most drawing steps that may run while one reply is still arriving.
+const MAX_PAINT_CHAIN: usize = 64;
+
+/// A drawing step safe to run before the whole plan has arrived: strokes that stay on
+/// the paper (the rest are refitted with the full plan), or a plain click or drag inside
+/// the Paint window.
+fn plain_paint_step(step: &PlannedStep, window: glide_uia::Rect, paper: Option<[i32; 4]>) -> bool {
+    let point = |x: &str, y: &str| {
+        let get = |k: &str| step.args.get(k).and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+        get(x).zip(get(y))
+    };
+    let inside = |p: Option<(i32, i32)>| p.is_some_and(|(x, y)| window.contains_point(x, y));
+    let flag = |k: &str| step.args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    match step.tool.as_str() {
+        "draw_strokes" => paper.is_none_or(|bounds| {
+            let mut fitted = step.args.clone();
+            crate::executor::fit_paper(&mut fitted, bounds);
+            fitted == step.args
+        }),
+        "drag" => inside(point("from_x", "from_y")) && inside(point("to_x", "to_y")),
+        "click" => {
+            !flag("double") && !flag("right")
+                && (step.args.get("name").is_some() || inside(point("x", "y")))
+        }
+        _ => false,
+    }
 }
 
 #[test]

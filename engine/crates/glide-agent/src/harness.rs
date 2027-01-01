@@ -556,6 +556,7 @@ impl AgentHarness {
         let mut exec_total_ms = 0u64;
         let mut verify_total_ms = 0u64;
         let mut model_calls_count = 0usize;
+        let mut turn_images = 0usize;
         let mut model_executed_actions = 0usize;
         let mut non_nav_actions_executed = 0usize;
         let mut annotation_succeeded = false;
@@ -786,6 +787,7 @@ impl AgentHarness {
         #[cfg(target_os = "linux")]
         let mut tried_jev = false;
         let mut bot_game: Option<crate::bot::Game> = None;
+        let mut local_board_started = false;
         let mut game_mode=None;
         let mut progress = Progress::default();
         #[cfg(target_os = "linux")]
@@ -1089,13 +1091,14 @@ impl AgentHarness {
 
             let mut steer_notes: Vec<String> = Vec::new();
             use crate::bot::Route;
-            let route = crate::bot::route(&input.text, last_snap.as_ref());
+            let mut route = crate::bot::route(&input.text, last_snap.as_ref());
+            let mut vision_board = None;
             if route != Route::Desktop {
                 game_mode = Some(route);
             }
             let navigation=last_snap.as_ref().filter(|s|crate::bot::chess_surface(s)).and_then(|_|crate::bot::navigation(&input.text));
             let local_game = matches!(route, Route::Board | Route::Hint | Route::Puzzle);
-            if (local_game || navigation.is_some()) && !input.is_final {
+            if (local_game || navigation.is_some() || last_snap.as_ref().is_some_and(crate::bot::chess_surface)) && !input.is_final {
                 self.live_status.write().activity = Activity::Watching;
                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4))
                     .await
@@ -1196,7 +1199,26 @@ impl AgentHarness {
                                 local_eligible = true,
                                 "Game admitted"
                             );
+                            local_board_started = true;
                             bot_game = Some(game)
+                        }
+                        Err(e) if !local_board_started && route == Route::Board && e.is::<crate::bot::MissingPosition>()
+                            && !self.hub.is_cancelled() && !self.hub.is_paused()
+                            && !cfg.model.trim().is_empty() => {
+                            // No local input yet. Re-check the same scoped foreground before
+                            // allowing the ordinary visual planner to inspect the bot board.
+                            match self.executor.uia.game_document().await {
+                                Ok(page) if page.window.hwnd == snap.window.hwnd
+                                    && !cfg.is_app_excluded(&page.window.process_name,&page.window.title)
+                                    && crate::bot::can_observe_setup(&page) => {
+                                    tracing::info!(local_eligible=false,reason=%e,"Using visual planner for computer board");
+                                    self.set_status_text("Reading the computer board visually");
+                                    vision_board=Some((page.window.hwnd, page.nodes[0].id.clone(),
+                                        page.nodes[0].value.clone(),input.text.clone()));
+                                    route=Route::Desktop;
+                                }
+                                _ => {final_summary=e.to_string();break;}
+                            }
                         }
                         Err(e) => {
                             tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
@@ -2427,8 +2449,15 @@ impl AgentHarness {
                 }
             }
 
-            // A failed/uncertain game must never cross the provider boundary.
-            if crate::bot::route(&input.text,last_snap.as_ref())!=crate::bot::Route::Desktop {
+            // A changed goal or foreground invalidates the pre-input visual handoff.
+            let visual_handoff=if let Some((hwnd,doc,url,goal))=vision_board.as_ref() {
+                goal==&input.text && !self.hub.is_cancelled() && !self.hub.is_paused()
+                    && self.executor.uia.game_document().await.is_ok_and(|p|
+                        p.window.hwnd==*hwnd && !cfg.is_app_excluded(&p.window.process_name,&p.window.title)
+                        && crate::bot::can_observe_setup(&p)
+                        && &p.nodes[0].id==doc && &p.nodes[0].value==url)
+            } else {false};
+            if !visual_handoff && crate::bot::route(&input.text,last_snap.as_ref())!=crate::bot::Route::Desktop {
                 final_summary="The board changed. Ask again to read the new position locally.".into();
                 break;
             }
@@ -3293,6 +3322,7 @@ impl AgentHarness {
             provider_turns_in_session += 1;
             #[cfg(test)]
             if let Some(mock)=&self.offline_game {mock.provider.fetch_add(1,std::sync::atomic::Ordering::Relaxed);anyhow::bail!("unexpected provider request");}
+            turn_images += req.images.len();
             model_calls_count += 1;
             let planner_req_ms = started.elapsed().as_millis() as u64;
             self.traces.update_attempt(&run_id, attempt_id, |s| {
@@ -5855,8 +5885,8 @@ impl AgentHarness {
             m.streamed_actions += streamed_actions_count;
             m.full_uia_count += full_uia_count;
             if let Some(mode)=game_mode {
-                tracing::info!(game_mode=?mode,cloud_calls=m.model_calls,images_sent=m.provider_images_count,
-                    uia_dumps=m.full_uia_count, "harness game totals");
+                tracing::info!(game_mode=?mode,cloud_calls=model_calls_count,images_sent=turn_images,
+                    uia_dumps=full_uia_count,run_cloud_calls=m.model_calls, "harness game totals");
             }
             m.targeted_uia_count += targeted_uia_count;
             m.local_cv_checks += local_cv_checks;

@@ -272,6 +272,7 @@ impl Backend {
                     if elem.CachedControlType()? == UIA_DocumentControlTypeId {
                         continue;
                     }
+                    let extracted = extract_node(&elem, nodes.len(), &window.rect);
                     if elem.CachedControlType()? == UIA_TextControlTypeId
                         && !elem.CachedIsPassword()?.as_bool()
                     {
@@ -284,9 +285,10 @@ impl Backend {
                             self.move_tail = Some((elem.clone(), name.clone()));
                         }
                         // Preserve non-interactive SAN history when the move list scrolls.
-                        if elem.CachedIsOffscreen()?.as_bool()
+                        if (elem.CachedIsOffscreen()?.as_bool()
+                            || extracted.is_none())
                             && !name.is_empty()
-                            && name.len() <= 16
+                            && name.len() <= 96
                         {
                             nodes.push(UiNode {
                                 role: "history".into(),
@@ -295,7 +297,7 @@ impl Backend {
                             });
                         }
                     }
-                    if let Some((n, _)) = extract_node(&elem, nodes.len(), &window.rect) {
+                    if let Some((n, _)) = extracted {
                         anyhow::ensure!(
                             !n.is_protected && n.dialog_title.is_none(),
                             "Dialog or protected field"

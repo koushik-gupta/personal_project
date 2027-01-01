@@ -91,16 +91,16 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         id: id.into(),
     })
 }
-// Screen orientation is independent of whose turn it is. Test both projections
-// against the legal replay. A flipped board must not silently swap players.
-// Only infer the opening when all 64 cells match the starting occupancy
-// and both pawn ranks give a clear, opposing color signal. Never assume
-// that an empty accessibility history means a new game.
-fn opening_side(page: &UiSnapshot, r: Rect) -> Option<Color> {
+// Local occupancy is only evidence for an opening or a unique, legal
+// continuation of a known board. It cannot reconstruct an arbitrary FEN.
+struct Grid {
+    occupied: u64,
+    side: Option<Color>,
+}
+
+fn read_grid(page: &UiSnapshot, r: Rect) -> Option<Grid> {
     use glide_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
-    if page.nodes.iter().any(|n| matches!(n.role.as_str(),"text"|"history")
-        && (is_chess_move_number(&n.name) || is_chess_san_move(&n.name)))
-        || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
+    if page.is_excluded_window || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
         return None;
     }
     let f = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Region {
@@ -109,44 +109,117 @@ fn opening_side(page: &UiSnapshot, r: Rect) -> Option<Color> {
     if (f.orig_left,f.orig_top,f.orig_width,f.orig_height)!=(r.left,r.top,r.width(),r.height()) {
         return None;
     }
-    tracing::info!(bytes_captured=f.bgra.len(),"local opening check");
-    let mut pawns = [0i32;2];
-    for row in 0..8usize {
-        for col in 0..8usize {
-            let mut dark = 0;
-            let mut light = 0;
-            let mut lo = 255;
-            let mut hi = 0;
-            for y in 4..16 {
-                for x in 4..16 {
-                    let px = (col*20+x)*f.width as usize/160;
-                    let py = (row*20+y)*f.height as usize/160;
-                    let i = (py*f.width as usize+px)*4;
-                    let v = (f.bgra[i] as i32 + f.bgra[i+1] as i32 + f.bgra[i+2] as i32)/3;
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                    dark += (v<85) as i32;
-                    light += (v>225) as i32;
-                }
-            }
-            if (2..6).contains(&row) {
-                if hi-lo>32 {return None}
-            } else if hi-lo<55 {
-                return None;
-            }
-            if row==1 || row==6 {
-                pawns[(row==6) as usize] += light-dark;
+    tracing::info!(bytes_captured=f.bgra.len(),"local chess crop");
+    classify_grid(&f.bgra, f.width as usize, f.height as usize)
+}
+
+fn classify_grid(pixels: &[u8], w: usize, h: usize) -> Option<Grid> {
+    if w < 240 || h < 240 || pixels.len()!=w*h*4 {return None}
+    let mut occupied = 0u64;
+    let mut ink = [0i32;8];
+    for cell in 0..64 {
+        let (row,col)=(cell/8,cell%8);
+        let mut samples = [0i32; 256];
+        let mut outer_min=255;
+        let mut outer_max=0;
+        for (i,v) in samples.iter_mut().enumerate() {
+            let x=(col*24+4+i%16)*w/192;
+            let y=(row*24+4+i/16)*h/192;
+            let at=4*(y*w+x);
+            *v=(pixels[at] as i32+pixels[at+1] as i32+pixels[at+2] as i32)/3;
+            if i%16<4 || i%16>=12 || i/16<4 || i/16>=12 {
+                outer_min=outer_min.min(*v);
+                outer_max=outer_max.max(*v);
             }
         }
+        // Ignore isolated pixels, small selection marks and compression noise.
+        samples.sort_unstable();
+        let spread=samples[250]-samples[5];
+        if spread<28 || outer_max-outer_min<25 {continue}
+        if spread<42 {return None}
+        occupied |= 1u64<<cell;
+        // Compare the interior of pieces, rather than counting bright board
+        // pixels as white pieces or requiring black squares to be black.
+        let mut center = 0;
+        for y in 9..15 {
+            for x in 9..15 {
+                let at=4*((row*24+y)*h/192*w+(col*24+x)*w/192);
+                center+=pixels[at] as i32+pixels[at+1] as i32+pixels[at+2] as i32;
+            }
+        }
+        ink[row]+=center/108;
     }
-    match pawns {
-        [a,b] if a < -90 && b > 90 => Some(Color::White),
-        [a,b] if b < -90 && a > 90 => Some(Color::Black),
-        _=>None
+    let contrast=ink[6]+ink[7]-ink[0]-ink[1];
+    let side=if contrast>400 {Some(Color::White)} else if contrast < -400 {Some(Color::Black)} else {None};
+    Some(Grid{occupied,side})
+}
+
+fn matches_grid(board:&Board, side:Color, grid:&Grid)->bool {
+    let pieces=board.occupied().0;
+    let projected=if side==Color::White {pieces.swap_bytes()} else {pieces.reverse_bits().swap_bytes()};
+    grid.occupied==projected
+}
+
+fn opening_side(page:&UiSnapshot,r:Rect)->Option<Color>{
+    let grid=read_grid(page,r)?;
+    matches_grid(&Board::default(),Color::White,&grid).then_some(grid.side).flatten()
+}
+
+fn unique_reply(board:&Board, side:Color, grid:&Grid)->Option<Move>{
+    let mut found=None;
+    let mut ambiguous=false;
+    board.generate_moves(|list|{
+        for mv in list {
+            let mut next=board.clone();
+            next.play_unchecked(mv);
+            if matches_grid(&next,side,grid) {
+                if found.replace(mv).is_some(){ambiguous=true;return true}
+            }
+        }
+        false
+    });
+    if ambiguous {None} else {found}
+}
+
+pub(crate) fn can_observe_setup(s:&UiSnapshot)->bool {
+    let Ok(game)=binding(s) else {return false};
+    let path=game.route.strip_prefix("https://www.chess.com/")
+        .or_else(|| game.route.strip_prefix("https://chess.com/"));
+    active(s) && path.is_some_and(|p| p=="play/computer" || p.starts_with("play/computer/")
+        || p.starts_with("game/computer/"))
+}
+
+fn numbered(label:&str)->bool{
+    let Some((num,tail))=label.split_once('.') else {return false};
+    num.parse::<u16>().is_ok_and(|n| n>0) && tail.split_whitespace().next()
+        .is_none_or(|v| is_chess_san_move(v) || v.starts_with(".."))
+}
+
+fn row_label(n:&glide_uia::UiNode)->Option<&str>{
+    if n.is_protected {return None}
+    let label=n.name.trim();
+    if matches!(n.role.as_str(),"text"|"history") {
+        return Some(label);
     }
+    // Edge sometimes exposes moves as buttons or a single labelled row.
+    if matches!(n.role.as_str(),"btn"|"listitem"|"item"|"link"|"group") &&
+       (is_chess_san_move(label) || label.eq_ignore_ascii_case("Starting Position") ||
+        numbered(label)) {
+        return Some(label)
+    }
+    None
+}
+
+fn has_rows(s:&UiSnapshot)->bool{
+    s.nodes.iter().filter_map(row_label).any(|name|
+        numbered(name))
 }
 
 fn verified_side(s:&UiSnapshot,r:Rect,b:&Board)->Result<Color>{
+    orientation(s,r,b,None)
+}
+
+fn orientation(s:&UiSnapshot,r:Rect,b:&Board,known:Option<Color>)->Result<Color>{
  let mut possible=[true,true];
  let mut player=None;
  let mut candidates=Vec::new();
@@ -188,7 +261,7 @@ fn verified_side(s:&UiSnapshot,r:Rect,b:&Board)->Result<Color>{
  }
  match possible {
      [false,false] => anyhow::bail!("orientation.conflicting_board"),
-     [true,true] => player.or_else(|| if b==&Board::default(){opening_side(s,r)}else{None}).context("No board coordinates, piece projection or Explorer color"),
+     [true,true] => player.or(known).or_else(|| if b==&Board::default(){opening_side(s,r)}else if b.fullmove_number()==1 && b.side_to_move()==Color::Black {let grid=read_grid(s,r)?; let color=grid.side?; matches_grid(b,color,&grid).then_some(color)}else{None}).context("No board coordinates, piece projection or Explorer color"),
      _ => {
          let facing = if possible[0] {Color::White} else {Color::Black};
          ensure!(player.is_none_or(|side|side==facing),"orientation.flipped_board");
@@ -214,10 +287,16 @@ fn parse_history<'a>(
     // Chromium may combine a full numbered move row into one accessible label.
     let mut tokens = Vec::new();
     for label in names.map(str::trim) {
-        let mut parts = label.split_whitespace();
-        if let Some(number) = parts.next().filter(|v| is_chess_move_number(v)) {
-            tokens.push(number);
-            tokens.extend(parts);
+        if let Some(dot) = label.find('.').filter(|&i|numbered(label) && is_chess_move_number(&label[..=i])) {
+            tokens.push(&label[..=dot]);
+            for part in label[dot+1..].split_whitespace() {
+                if let Some(i)=part.find('.').filter(|&i|is_chess_move_number(&part[..=i])) {
+                    tokens.push(&part[..=i]);
+                    if part.len()>i+1 {tokens.push(&part[i+1..]);}
+                } else {
+                    tokens.push(part);
+                }
+            }
         } else {
             tokens.push(label);
         }
@@ -299,24 +378,40 @@ fn full_history(page:&UiSnapshot)->Option<(Board,Vec<String>,Vec<u64>)>{
             let full = replay(
                 page.nodes
                     .iter()
-                    .filter(|n| matches!(n.role.as_str(), "history" | "text"))
-                    .map(|n| n.name.as_str()),
+                    .filter_map(row_label),
                 &[],
             )?;
-            position(page, &full.1)
+            if page.nodes.iter().filter(|n|n.role!="history").filter_map(row_label)
+                .any(|name|numbered(name)) {
+                position(page, &full.1)
+            } else {
+                // A scrolled-out history must match a live board crop.
+                let r=chess_board_rect(page)?;
+                let side=verified_side(page,r,&full.0).ok()?;
+                matches_grid(&full.0,side,&read_grid(page,r)?).then_some(full)
+            }
         }).or_else(|| {
-            opening_side(page,chess_board_rect(page)?)?;
-            let board=Board::default();
+            if has_rows(page) {return None}
+            let grid=read_grid(page,chess_board_rect(page)?)?;
+            let mut board=Board::default();
             let hash=board.hash();
-            Some((board,Vec::new(),vec![hash]))
+            if matches_grid(&board,Color::White,&grid) {
+                return Some((board,Vec::new(),vec![hash]));
+            }
+            // The computer may already have played White's opening move.
+            let side=grid.side?;
+            let first=unique_reply(&board,side,&grid)?;
+            let san=display_san_move(&board,first).to_string();
+            board.play_unchecked(first);
+            let history=vec![hash,board.hash()];
+            Some((board,vec![san],history))
         })
 }
 fn position(s: &UiSnapshot, previous: &[String]) -> Option<(Board, Vec<String>, Vec<u64>)> {
     replay(
         s.nodes
             .iter()
-            .filter(|n| n.role == "text")
-            .map(|n| n.name.as_str()),
+            .filter(|n|n.role!="history").filter_map(row_label),
         previous,
     )
 }
@@ -332,6 +427,15 @@ impl Drop for Game {
         );
     }
 }
+#[derive(Debug)]
+pub(crate) struct MissingPosition;
+impl std::fmt::Display for MissingPosition {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("No readable move history or settled opening position")
+    }
+}
+impl std::error::Error for MissingPosition {}
+
 impl Game {
     pub async fn start(
         s: &UiSnapshot,
@@ -341,7 +445,14 @@ impl Game {
         cfg: &glide_core::AppConfig,
     ) -> Result<Self> {
         let page = uia.reacquire_game().await?;
-        Self::from_document(s,page,hub,signal,cfg)
+        let first=Self::from_document(s,page.clone(),hub,signal.clone(),cfg);
+        if first.as_ref().err().is_none_or(|e|!e.is::<MissingPosition>()) {return first}
+        // Edge can expose the panel before the board has settled.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        ensure!(!hub.is_cancelled() && !hub.is_paused(),"Interrupted game");
+        let fresh=uia.reacquire_game().await?;
+        ensure!(binding(&page)?==binding(&fresh)?,"Chess document changed");
+        Self::from_document(s,fresh,hub,signal,cfg)
     }
     pub(crate) fn from_document(s:&UiSnapshot,page:UiSnapshot,hub:&SteeringHub,signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig)->Result<Self>{
         ensure!(
@@ -357,8 +468,9 @@ impl Game {
         let rect = chess_board_rect(&page).context("Board not found")?;
 
         let complete=full_history(&page);
-        let (board, moves, history) = complete.context("Incomplete or illegal move list")?;
+        let (board, moves, history) = complete.ok_or(MissingPosition)?;
         let color=verified_side(&page,rect,&board)?;
+        tracing::info!(plies=moves.len(),source=if has_rows(&page) {"moves"} else {"opening"},?color,"Local chess position acquired");
         Ok(Self {
             recoveries:Default::default(),
             observations: std::sync::atomic::AtomicUsize::new(1),
@@ -436,7 +548,7 @@ impl Game {
                         .cfg
                         .is_app_excluded(&refreshed.window.process_name, &refreshed.window.title)
                     && chess_board_rect(&refreshed) == Some(r)
-                    && verified_side(&refreshed,r,&self.update(&refreshed).or_else(||position(&refreshed,&[])).context("Unverified layout history")?.0)?==self.color,
+                    && orientation(&refreshed,r,&self.update(&refreshed).or_else(||position(&refreshed,&[])).context("Unverified layout history")?.0,Some(self.color))?==self.color,
                 "Could not reacquire board"
             );
             self.rect = r;
@@ -455,12 +567,11 @@ impl Game {
         let moves = parse_history(
             s.nodes
                 .iter()
-                .filter(|n| n.role == "text")
-                .map(|n| n.name.as_str()),
+                .filter(|n|n.role!="history").filter_map(row_label),
             &self.moves,
         ).or_else(|| {
-            if self.moves.is_empty() && opening_side(s,self.rect)==Some(self.color) {
-                Some(Vec::new())
+            if !has_rows(s) && matches_grid(&self.board,self.color,&read_grid(s,self.rect)?) {
+                Some(self.moves.clone())
             } else { None }
         })?;
         let mut b = self.board.clone();
@@ -478,6 +589,25 @@ impl Game {
             "legal suffix"
         );
         Some((b, moves, h))
+    }
+    fn visual_progress(&self,s:&UiSnapshot,own:Option<Move>,expected:&Board)
+        -> Option<(Board,Vec<String>,Vec<u64>)> {
+        if has_rows(s) {return None}
+        let grid=read_grid(s,self.rect)?;
+        let mut moves=self.moves.clone();
+        let mut history=self.history.clone();
+        let mut board=expected.clone();
+        if let Some(mv)=own {
+            moves.push(self.label(mv));
+            history.push(board.hash());
+        }
+        if !matches_grid(&board,self.color,&grid) {
+            let reply=unique_reply(&board,self.color,&grid)?;
+            moves.push(display_san_move(&board,reply).to_string());
+            board.play_unchecked(reply);
+            history.push(board.hash());
+        }
+        Some((board,moves,history))
     }
     async fn recover(&mut self,uia:&glide_uia::UiaEngine,s:&UiSnapshot)->Result<UiSnapshot>{
         self.recoveries.take()?;
@@ -508,7 +638,7 @@ impl Game {
             else {remap(old_rect,self.rect,x,y)?}
         }else{(x,y)};
         ensure!(
-            active(&s) && verified_side(&s,self.rect,&self.board)? == self.color,
+            active(&s) && orientation(&s,self.rect,&self.board,Some(self.color))? == self.color,
             "Board state changed"
         );
         ensure!(
@@ -603,7 +733,17 @@ impl Game {
             );
             let verify = Instant::now();
             let s = self.read(uia).await?;
-            let progress=self.update(&s);
+            let mut progress=self.update(&s);
+            if progress.as_ref().is_none_or(|(_,m,_)|m.len()<=self.moves.len()) && !has_rows(&s) {
+                if let Some(candidate)=self.visual_progress(&s,mv,&expected) {
+                    // A transient animation cannot authorize a second move.
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    self.guard()?;
+                    if read_grid(&s,self.rect).is_some_and(|g|matches_grid(&candidate.0,self.color,&g)){
+                        progress=Some(candidate);
+                    }
+                }
+            }
             if !rescanned && started.elapsed()>Duration::from_millis(1100) && progress.as_ref().is_none_or(|(_,m,_)|m.len()<=required){
                 self.guard()?;
                 let full=uia.reacquire_game().await?;
@@ -638,7 +778,7 @@ impl Game {
                     }
                     if moves.len() == required + 1 && b.side_to_move() == self.color {
                         ensure!(
-                            active(&s) && verified_side(&s,self.rect,&b)? == self.color,
+                            active(&s) && orientation(&s,self.rect,&b,Some(self.color))? == self.color,
                             "Unverified opponent reply"
                         );
                         self.predicted = ponder.finish(&b, &h);
@@ -913,8 +1053,8 @@ pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let has = |w: &str| words.contains(&w);
     let board_command = page && matches!(words.as_slice(),
         ["play"] | ["play","now"] | ["start","playing"] | ["play","it"] | ["play","for","me"] | ["play","this","game"] | ["play","the","game"] |
-        ["continue","playing"] | ["continue","the","game"]);
-    if requested(goal) || board_command {
+        ["continue","playing"] | ["continue","the","game"] | ["continue","this","game"]);
+    if requested(goal) || board_command || (page && g.ends_with("continue this game") && !has("not") && !has("don")) {
         return Route::Board;
     }
     if (page || has("chess")) && (has("hint") || has("suggest") || has("analyze")
@@ -1032,4 +1172,47 @@ use crate::games::{Category,GameGate};
  for cmd in ["suggest a move","analyze this position","hint"]{
  assert_eq!(route(cmd,Some(&page)),Route::Hint,"{cmd}");
  }
+}
+
+#[cfg(test)]
+mod edge_replay {
+    use super::*;
+
+    #[test]
+    fn compact_rows_and_buttons() {
+        let mut s=UiSnapshot::default();
+        for label in ["1.e4 e5", "2.", "Nf3", "Nc6"] {
+            s.nodes.push(glide_uia::UiNode {role:"btn".into(),name:label.into(),..Default::default()});
+        }
+        let (_,moves,hashes)=position(&s,&[]).unwrap();
+        assert_eq!(moves.len(),4);
+        assert_eq!(hashes.len(),5);
+        assert!(replay(["1.e4 e5 2.Nf3 Nc6"].into_iter(),&[]).is_some());
+        assert!(replay(["1.e4 e6 2.e5 e5"].into_iter(),&[]).is_none());
+    }
+
+    #[test]
+    fn crop_and_unique_reply_both_orientations() {
+        let mut pixels=vec![150u8;480*480*4];
+        for row in [0usize,1,6,7] {
+            for col in 0..8 {
+                for y in 15..45 {
+                    for x in 15..45 {
+                        let i=((row*60+y)*480+col*60+x)*4;
+                        pixels[i..i+3].fill(if row<2 {35}else{245});
+                    }
+                }
+            }
+        }
+        let grid=classify_grid(&pixels,480,480).unwrap();
+        assert_eq!(grid.side,Some(Color::White));
+        assert!(matches_grid(&Board::default(),Color::White,&grid));
+        let board=Board::default();
+        let mv=parse_san_move(&board,"e4").unwrap();
+        for (side,from,to) in [(Color::White,52,36),(Color::Black,11,27)] {
+            let after=Grid{occupied:grid.occupied^(1u64<<from)^(1u64<<to),side:Some(side)};
+            assert_eq!(unique_reply(&board,side,&after),Some(mv));
+            assert!(unique_reply(&board,side,&grid).is_none());
+        }
+    }
 }

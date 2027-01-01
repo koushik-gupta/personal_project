@@ -1,5 +1,6 @@
 mod shapes;
 mod bot;
+mod game2048;
 pub mod games;
 #[cfg(target_os = "linux")]
 mod linux_board;

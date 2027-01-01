@@ -1145,6 +1145,39 @@ impl AgentHarness {
                 final_summary=match result{Ok(summary)=>{local_actions_count+=1;summary},Err(e)=>e.to_string()};
                 break;
             }
+            if pinned_hwnd.is_none()
+                && !local_game
+                && let Some(snap) = last_snap.as_ref()
+                && !snap.is_excluded_window
+                && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)
+                && crate::game2048::requested(&input.text, snap)
+            {
+                self.set_status_text("Playing 2048 locally");
+                let result = tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => Err(anyhow::anyhow!("Cancelled")),
+                    Some(ev) = next_user_intent(steer_rx, &input) => {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_none() {
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        }
+                        continue 'planning;
+                    }
+                    result = crate::game2048::run(&self.executor, &self.hub, &cfg, snap.window.hwnd) => result,
+                };
+                match result {
+                    Ok(summary) => {
+                        final_success = true;
+                        final_summary = summary;
+                        break;
+                    }
+                    Err(e) => {
+                        // Soft fallthrough: if the 2048 site is canvas-only or unreadable,
+                        // hand off cleanly to the universal LLM planner.
+                        tracing::info!(game_mode="changing_grid", local_eligible=false, reason=%e, "2048 local solver unavailable; falling through to planner");
+                    }
+                }
+            }
             if local_game {
                 let reason = if pinned_hwnd.is_some() {
                     Some("Game input is unavailable in pinned windows")

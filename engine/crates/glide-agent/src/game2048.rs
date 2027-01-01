@@ -55,27 +55,53 @@ pub(crate) fn is_surface(s: &UiSnapshot) -> bool {
     })
 }
 
-/// True when the user asks to play 2048 on a 2048 page.
-pub(crate) fn requested(goal: &str, s: &UiSnapshot) -> bool {
-    if !is_surface(s) {
-        return false;
-    }
+fn has_blocking_modal_or_input(s: &UiSnapshot) -> bool {
+    s.nodes.iter().any(|n| {
+        n.dialog_title.is_some()
+            || n.layer.is_some()
+            || (n.has_focus
+                && (n.is_protected
+                    || matches!(n.role.as_str(), "edit" | "combo" | "password")))
+    })
+}
+
+/// True when the utterance names a visible clickable UIA control
+/// (e.g. "New Game", "Give Feedback") without any hardcoded verb list.
+fn targets_visible_control(goal: &str, s: &UiSnapshot) -> bool {
     let g = goal.to_ascii_lowercase();
-    if g.trim_end().ends_with('?') {
+    s.nodes.iter().any(|n| {
+        if !n.is_enabled || n.rect.is_empty() {
+            return false;
+        }
+        if !matches!(
+            n.role.as_str(),
+            "btn" | "button" | "link" | "menuitem" | "tab"
+        ) {
+            return false;
+        }
+        let label = n.name.trim().to_ascii_lowercase();
+        let words = label.split_whitespace().count();
+        label.len() >= 5 && words <= 4 && label != "2048" && g.contains(&label)
+    })
+}
+
+/// State-gated 2048 routing: no hardcoded positive verb or phrase lists.
+pub(crate) fn requested(goal: &str, s: &UiSnapshot) -> bool {
+    if !is_surface(s) || has_blocking_modal_or_input(s) {
         return false;
     }
-    let words: Vec<&str> = g
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let has = |w: &str| words.contains(&w);
-    if ["not", "don", "dont", "stop", "avoid", "explain", "hint", "how"]
-        .iter()
-        .any(|w| has(w))
-    {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') {
         return false;
     }
-    has("play") || has("continue") || has("solve") || has("win") || has("2048")
+    let g = trimmed.to_ascii_lowercase();
+    let is_negated = g.contains("n't")
+        || g.split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "not" | "dont" | "stop" | "never"));
+    if is_negated || targets_visible_control(&g, s) {
+        return false;
+    }
+    true
 }
 
 fn slide_line(line: [u8; 4]) -> ([u8; 4], u32) {
@@ -383,8 +409,96 @@ pub(crate) fn read_board(s: &UiSnapshot) -> Option<Board> {
     Some(board)
 }
 
-/// Finds the largest contiguous near-square board block differing from the
-/// page's corner background color (theme- and site-agnostic, ignores header & side ads).
+fn estimate_page_bg(data: &[u8], w: usize, h: usize) -> [i16; 3] {
+    let px = |x: usize, y: usize| -> [i16; 3] {
+        let i = (y * w + x) * 4;
+        [data[i] as i16, data[i + 1] as i16, data[i + 2] as i16]
+    };
+    let xs = [4, 8, 92, 96].map(|p| (w * p / 100).clamp(2, w.saturating_sub(3)));
+    let ys = [15, 25, 35, 45, 55, 65, 75, 85].map(|p| (h * p / 100).clamp(2, h.saturating_sub(3)));
+    let mut buckets: std::collections::HashMap<(i16, i16, i16), Vec<[i16; 3]>> =
+        std::collections::HashMap::new();
+    for y in ys {
+        for x in xs {
+            let p = px(x, y);
+            buckets
+                .entry((p[0] >> 3, p[1] >> 3, p[2] >> 3))
+                .or_default()
+                .push(p);
+        }
+    }
+    let best = buckets
+        .into_values()
+        .max_by_key(|v| v.len())
+        .unwrap_or_default();
+    let mut bg = [0i16; 3];
+    for c in 0..3 {
+        let mut vals: Vec<i16> = best.iter().map(|p| p[c]).collect();
+        vals.sort_unstable();
+        bg[c] = vals[vals.len() / 2];
+    }
+    bg
+}
+
+/// Scores uniform 4x4 internal gutters contrasting with 16 cell interiors (theme-agnostic).
+fn grid_4x4_score(data: &[u8], w: usize, h: usize, x0: usize, y0: usize, size: usize) -> f64 {
+    if size < 80 || x0 + size > w || y0 + size > h {
+        return 0.0;
+    }
+    let px = |x: usize, y: usize| -> [i16; 3] {
+        let i = (y * w + x) * 4;
+        [data[i] as i16, data[i + 1] as i16, data[i + 2] as i16]
+    };
+    let diff = |a: [i16; 3], b: [i16; 3]| -> i16 {
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
+    };
+    let off = (size / 12).max(4);
+    let mut gutter_diffs = Vec::with_capacity(24);
+    let mut gutter_pixels = Vec::with_capacity(24);
+    for k in [1usize, 2, 3] {
+        let gx = x0 + (size * k) / 4;
+        let gy = y0 + (size * k) / 4;
+        for m in [1usize, 3, 5, 7] {
+            let cy = y0 + (size * m) / 8;
+            let cx = x0 + (size * m) / 8;
+            let gv = px(gx, cy);
+            gutter_pixels.push(gv);
+            let dv = diff(gv, px(gx.saturating_sub(off), cy))
+                .min(diff(gv, px((gx + off).min(w - 1), cy)));
+            gutter_diffs.push(dv);
+            let gh = px(cx, gy);
+            gutter_pixels.push(gh);
+            let dh = diff(gh, px(cx, gy.saturating_sub(off)))
+                .min(diff(gh, px(cx, (gy + off).min(h - 1))));
+            gutter_diffs.push(dh);
+        }
+    }
+    gutter_diffs.sort_unstable();
+    let contrast = gutter_diffs[gutter_diffs.len() / 2] as f64;
+    if contrast < 4.0 {
+        return 0.0;
+    }
+    let n = gutter_pixels.len() as f64;
+    let mut std_sum = 0.0;
+    for c in 0..3 {
+        let mean = gutter_pixels.iter().map(|p| p[c] as f64).sum::<f64>() / n;
+        let var = gutter_pixels
+            .iter()
+            .map(|p| (p[c] as f64 - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        std_sum += var.sqrt();
+    }
+    let gutter_std = std_sum / 3.0;
+    if gutter_std > 28.0 {
+        return 0.0;
+    }
+    (contrast + 4.0) / (1.0 + gutter_std * 0.15)
+}
+
 pub(crate) fn find_board_rect(data: &[u8], w: usize, h: usize) -> Option<Rect> {
     if w < 160 || h < 160 || data.len() != w * h * 4 {
         return None;
@@ -394,91 +508,130 @@ pub(crate) fn find_board_rect(data: &[u8], w: usize, h: usize) -> Option<Rect> {
         [data[i] as i16, data[i + 1] as i16, data[i + 2] as i16]
     };
     let diff = |a: [i16; 3], b: [i16; 3]| -> i16 {
-        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
     };
-    // Estimate page background from the 4 outer corners (avoids side ads).
-    let mut corners = [
-        px(4, h.saturating_sub(5)),
-        px(w.saturating_sub(5), h.saturating_sub(5)),
-        px(4, h / 2),
-        px(w.saturating_sub(5), h / 2),
-    ];
-    let mut page_bg = [0i16; 3];
-    for c in 0..3 {
-        let mut vals = corners.map(|p| p[c]);
-        vals.sort_unstable();
-        page_bg[c] = vals[2];
-    }
-    let _ = &mut corners;
-
-    // Build a coarse grid mask (step 4px) of non-background pixels and find the
-    // largest connected near-square filled component.
+    let page_bg = estimate_page_bg(data, w, h);
+    let min_dim = (w.min(h) / 6).clamp(96, 120);
     let step = 4usize;
     let gw = w / step;
     let gh = h / step;
-    let mut fg = vec![false; gw * gh];
-    for gy in 0..gh {
-        let y = gy * step + step / 2;
-        for gx in 0..gw {
-            let x = gx * step + step / 2;
-            fg[gy * gw + gx] = diff(px(x, y), page_bg) >= 18;
-        }
-    }
-    let mut visited = vec![false; gw * gh];
-    let mut best: Option<(usize, Rect)> = None;
-    let mut stack = Vec::new();
-    for sy in 0..gh {
-        for sx in 0..gw {
-            let start = sy * gw + sx;
-            if !fg[start] || visited[start] {
-                continue;
+    let mut best: Option<(f64, Rect)> = None;
+    let mut rejected_log: Vec<String> = Vec::new();
+    for thresh in [16i16, 10, 28] {
+        let mut fg = vec![false; gw * gh];
+        for gy in 0..gh {
+            let y = gy * step + step / 2;
+            for gx in 0..gw {
+                let x = gx * step + step / 2;
+                fg[gy * gw + gx] = diff(px(x, y), page_bg) >= thresh;
             }
-            visited[start] = true;
-            stack.push((sx, sy));
-            let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
-            let mut count = 0usize;
-            while let Some((cx, cy)) = stack.pop() {
-                count += 1;
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
-                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = cx as isize + dx;
-                    let ny = cy as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < gw && (ny as usize) < gh {
-                        let ni = ny as usize * gw + nx as usize;
-                        if fg[ni] && !visited[ni] {
-                            visited[ni] = true;
-                            stack.push((nx as usize, ny as usize));
+        }
+        let mut visited = vec![false; gw * gh];
+        let mut stack = Vec::new();
+        for sy in 0..gh {
+            for sx in 0..gw {
+                let start = sy * gw + sx;
+                if !fg[start] || visited[start] {
+                    continue;
+                }
+                visited[start] = true;
+                stack.push((sx, sy));
+                let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
+                let mut count = 0usize;
+                while let Some((cx, cy)) = stack.pop() {
+                    count += 1;
+                    min_x = min_x.min(cx);
+                    max_x = max_x.max(cx);
+                    min_y = min_y.min(cy);
+                    max_y = max_y.max(cy);
+                    for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                        let nx = cx as isize + dx;
+                        let ny = cy as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < gw && (ny as usize) < gh {
+                            let ni = ny as usize * gw + nx as usize;
+                            if fg[ni] && !visited[ni] {
+                                visited[ni] = true;
+                                stack.push((nx as usize, ny as usize));
+                            }
                         }
                     }
                 }
-            }
-            let bw = (max_x - min_x + 1) * step;
-            let bh = (max_y - min_y + 1) * step;
-            if bw < 160 || bh < 160 {
-                continue;
-            }
-            let ratio = bw as f64 / bh as f64;
-            if !(0.82..=1.22).contains(&ratio) {
-                continue;
-            }
-            let bbox_cells = (max_x - min_x + 1) * (max_y - min_y + 1);
-            let density = count as f64 / bbox_cells as f64;
-            if density < 0.72 {
-                continue;
-            }
-            let rect = Rect {
-                left: (min_x * step) as i32,
-                top: (min_y * step) as i32,
-                right: ((max_x + 1) * step) as i32,
-                bottom: ((max_y + 1) * step) as i32,
-            };
-            if best.is_none_or(|(prev, _)| count > prev) {
-                best = Some((count, rect));
+                let bw = (max_x - min_x + 1) * step;
+                let bh = (max_y - min_y + 1) * step;
+                if bw < min_dim || bh < min_dim {
+                    continue;
+                }
+                if bw > w * 92 / 100 && bh > h * 92 / 100 {
+                    if rejected_log.len() < 6 {
+                        rejected_log.push(format!("t={thresh} {bw}x{bh}:full_frame"));
+                    }
+                    continue;
+                }
+                let ratio = bw as f64 / bh as f64;
+                let bbox_cells = (max_x - min_x + 1) * (max_y - min_y + 1);
+                let density = count as f64 / bbox_cells as f64;
+                let x0 = min_x * step;
+                let y0 = min_y * step;
+                if (0.82..=1.22).contains(&ratio) {
+                    let gscore = grid_4x4_score(data, w, h, x0, y0, bw.min(bh));
+                    if density >= 0.65 || (density >= 0.18 && gscore >= 4.0) {
+                        let score = bbox_cells as f64 * (1.0 + gscore * 0.35);
+                        let rect = Rect {
+                            left: x0 as i32,
+                            top: y0 as i32,
+                            right: (x0 + bw) as i32,
+                            bottom: (y0 + bh) as i32,
+                        };
+                        if best.is_none_or(|(prev, _)| score > prev) {
+                            best = Some((score, rect));
+                        }
+                    } else if rejected_log.len() < 6 {
+                        rejected_log.push(format!(
+                            "t={thresh} {bw}x{bh} r={ratio:.2} d={density:.2} g={gscore:.1}:low_density"
+                        ));
+                    }
+                } else if ratio < 0.82 && bh <= h * 95 / 100 && density >= 0.45 {
+                    let mut sy_px = y0;
+                    while sy_px + bw <= y0 + bh {
+                        let gscore = grid_4x4_score(data, w, h, x0, sy_px, bw);
+                        if gscore >= 4.0 {
+                            let area = ((bw / step) * (bw / step)) as f64;
+                            let score = area * (1.0 + gscore * 0.35);
+                            let rect = Rect {
+                                left: x0 as i32,
+                                top: sy_px as i32,
+                                right: (x0 + bw) as i32,
+                                bottom: (sy_px + bw) as i32,
+                            };
+                            if best.is_none_or(|(prev, _)| score > prev) {
+                                best = Some((score, rect));
+                            }
+                        }
+                        sy_px += 8;
+                    }
+                } else if rejected_log.len() < 6 {
+                    rejected_log.push(format!(
+                        "t={thresh} {bw}x{bh} r={ratio:.2} d={density:.2}:aspect"
+                    ));
+                }
             }
         }
+        if best.is_some() {
+            break;
+        }
+    }
+    if best.is_none() {
+        tracing::info!(
+            frame_w = w,
+            frame_h = h,
+            ?page_bg,
+            min_dim,
+            rejected = ?rejected_log,
+            "2048 find_board_rect found no candidate"
+        );
     }
     best.map(|(_, r)| r)
 }
@@ -651,13 +804,30 @@ async fn read_grid_via_vision(
     Ok((board, cells))
 }
 
-fn find_screen_board(hwnd: isize) -> Result<Rect> {
+fn find_screen_board(hwnd: isize, doc_rect: Option<Rect>) -> Result<Rect> {
     use glide_cursor::{ScreenResolution, ScreenshotScope, capture_raw_bgra_frame};
     ensure!(
         glide_cursor::foreground_window_rect().is_some_and(|w| w.0 == hwnd),
         "2048 window lost focus"
     );
-    let f = capture_raw_bgra_frame(ScreenResolution::P720, ScreenshotScope::Window)?;
+    let scope = match doc_rect {
+        Some(r) => ScreenshotScope::Region {
+            left: r.left,
+            top: r.top,
+            width: r.width(),
+            height: r.height(),
+        },
+        None => ScreenshotScope::Window,
+    };
+    let f = capture_raw_bgra_frame(ScreenResolution::P720, scope)?;
+    tracing::info!(
+        frame_w = f.width,
+        frame_h = f.height,
+        orig_w = f.orig_width,
+        orig_h = f.orig_height,
+        cropped_to_doc = doc_rect.is_some(),
+        "2048 pixel board scan started"
+    );
     let local = find_board_rect(&f.bgra, f.width as usize, f.height as usize)
         .context("No square 4x4 2048 board found on screen")?;
     let sx = |x: i32| f.orig_left + x * f.orig_width / f.width as i32;
@@ -692,7 +862,12 @@ pub(crate) async fn run(
     let (mut board, board_rect, mut palette) = if let Some(b) = read_board(&snap) {
         (b, None, None)
     } else {
-        let rect = find_screen_board(hwnd)?;
+        let doc_rect = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "doc" && n.rect.width() >= 200 && n.rect.height() >= 200)
+            .map(|n| n.rect);
+        let rect = find_screen_board(hwnd, doc_rect)?;
         let (b, cells) = read_grid_via_vision(providers, cfg, rect, hwnd).await?;
         cloud_calls += 1;
         let mut pal = ColorPalette::default();
@@ -966,5 +1141,23 @@ mod tests {
         assert_eq!(pal.classify_spawn([162, 174, 186]), Some(0));
         assert_eq!(pal.classify_spawn([217, 229, 238]), Some(1));
         assert_eq!(pal.classify_spawn([201, 223, 236]), Some(2));
+    }
+
+    #[test]
+    fn routing_accepts_imperfect_stt_and_yields_to_visible_buttons() {
+        let mut s = UiSnapshot::default();
+        s.window.title = "2048 • Play the Free Online Game".into();
+        s.nodes.push(UiNode {
+            role: "btn".into(),
+            name: "New Game".into(),
+            is_enabled: true,
+            rect: Rect { left: 600, top: 80, right: 739, bottom: 130 },
+            ..Default::default()
+        });
+        assert!(requested("He played his game.", &s));
+        assert!(requested("Keep going", &s));
+        assert!(!requested("Press New Game", &s));
+        assert!(!requested("What is my score?", &s));
+        assert!(!requested("Don't play", &s));
     }
 }

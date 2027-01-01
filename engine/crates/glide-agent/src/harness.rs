@@ -1098,7 +1098,12 @@ impl AgentHarness {
             }
             let navigation=last_snap.as_ref().filter(|s|crate::bot::chess_surface(s)).and_then(|_|crate::bot::navigation(&input.text));
             let local_game = matches!(route, Route::Board | Route::Hint | Route::Puzzle);
-            if (local_game || navigation.is_some() || last_snap.as_ref().is_some_and(crate::bot::chess_surface)) && !input.is_final {
+            if (local_game
+                || navigation.is_some()
+                || last_snap.as_ref().is_some_and(crate::bot::chess_surface)
+                || last_snap.as_ref().is_some_and(crate::game2048::is_surface))
+                && !input.is_final
+            {
                 self.live_status.write().activity = Activity::Watching;
                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4))
                     .await
@@ -1149,6 +1154,7 @@ impl AgentHarness {
             if pinned_hwnd.is_none()
                 && !local_game
                 && !local_2048_failed
+                && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
                 && let Some(snap) = last_snap.as_ref()
                 && !snap.is_excluded_window
                 && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)

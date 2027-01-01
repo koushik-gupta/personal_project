@@ -983,6 +983,7 @@ impl Game {
                     && orientation(&refreshed, r, &layout_board, Some(self.color))? == self.color,
                 "Could not reacquire board"
             );
+            let old_rect = self.rect;
             self.rect = r;
             if rebased_board {
                 if let Some(frame) = BoardFrame::capture(&refreshed, r) {
@@ -990,7 +991,17 @@ impl Game {
                 }
             }
             s = refreshed;
-            tracing::info!(layout_recoveries = 1, rebased_board, "board reacquired");
+            tracing::info!(
+                layout_recoveries = 1,
+                rebased_board,
+                old_left = old_rect.left,
+                old_top = old_rect.top,
+                new_left = r.left,
+                new_top = r.top,
+                new_w = r.width(),
+                new_h = r.height(),
+                "board reacquired"
+            );
         }
         self.guard()?;
         tracing::info!(
@@ -1060,8 +1071,21 @@ impl Game {
             tracing::info!(occupancy_matches=count, occupied=grid.occupied.count_ones(), stalled,
                 "Chess occupancy fallback");
             if let Some(mv) = candidate {
+                tracing::info!(
+                    source = "occupancy",
+                    reply = %display_san_move(expected, mv),
+                    occupied = grid.occupied.count_ones(),
+                    mask = format_args!("{mask:016x}"),
+                    "Chess continuation accepted"
+                );
                 reply = Some(Progress::Reply(mv));
             } else if own.is_some() && matches_grid(expected, self.color, &grid) {
+                tracing::info!(
+                    source = "occupancy_own",
+                    occupied = grid.occupied.count_ones(),
+                    mask = format_args!("{mask:016x}"),
+                    "Chess own move accepted via occupancy"
+                );
                 reply = Some(Progress::Own);
             }
         }
@@ -1069,15 +1093,29 @@ impl Game {
         let mut moves = self.moves.clone();
         let mut history = self.history.clone();
         let mut board = expected.clone();
-        if let Some(mv) = own {
-            moves.push(self.label(mv));
+        let own_san = own.map(|mv| self.label(mv));
+        if let Some(san) = &own_san {
+            moves.push(san.clone());
             history.push(board.hash());
         }
-        if let Progress::Reply(mv) = reply {
-            moves.push(display_san_move(&board, mv).to_string());
+        let reply_san = if let Progress::Reply(mv) = reply {
+            let san = display_san_move(&board, mv).to_string();
+            moves.push(san.clone());
             board.play_unchecked(mv);
             history.push(board.hash());
-        }
+            Some(san)
+        } else {
+            None
+        };
+        tracing::info!(
+            mask = format_args!("{mask:016x}"),
+            own = own_san.as_deref().unwrap_or(""),
+            reply = reply_san.as_deref().unwrap_or(""),
+            plies = moves.len(),
+            observed = observed.is_some(),
+            fen = %board,
+            "Chess visual candidate"
+        );
         Some(((board, moves, history), frame))
     }
     async fn recover(&mut self,uia:&glide_uia::UiaEngine,s:&UiSnapshot)->Result<UiSnapshot>{
@@ -1175,6 +1213,13 @@ impl Game {
             );
             let uci = display_uci_move(&self.board, m).to_string();
             promotion = promotion_name(&uci);
+            tracing::info!(
+                san = %self.label(m),
+                uci = %uci,
+                plies = self.moves.len(),
+                fen = %self.board,
+                "Dispatching chess move"
+            );
             for (idx, pair) in uci.as_bytes()[..4].chunks_exact(2).enumerate() {
                 let (mut f, mut r) = ((pair[0] - b'a') as i32, (b'8' - pair[1]) as i32);
                 if self.color == Color::Black {
@@ -1213,8 +1258,27 @@ impl Game {
             let stalled = elapsed >= Duration::from_secs(8);
             let s = if stalled || (!rescanned && elapsed > Duration::from_millis(1100)) {
                 if stalled {
-                    recovery.take().context("No verified reply after full board rescans; no replay")?;
-                    tracing::warn!(plies=self.moves.len(), "Reacquiring stalled chess position");
+                    if recovery.take().is_err() {
+                        tracing::error!(
+                            plies = self.moves.len(),
+                            moves = ?self.moves,
+                            pending = pending.map(|m| self.label(m)).unwrap_or_default(),
+                            fen = %self.board,
+                            expected_fen = %expected,
+                            rect_left = self.rect.left,
+                            rect_top = self.rect.top,
+                            rect_w = self.rect.width(),
+                            rect_h = self.rect.height(),
+                            "Chess stalled without verified reply"
+                        );
+                        anyhow::bail!("No verified reply after full board rescans; no replay");
+                    }
+                    tracing::warn!(
+                        plies = self.moves.len(),
+                        pending = pending.map(|m| self.label(m)).unwrap_or_default(),
+                        fen = %self.board,
+                        "Reacquiring stalled chess position"
+                    );
                 }
                 let fresh = observe(uia, &self.cfg, self.hwnd, true).await?;
                 self.guard()?;
@@ -1260,9 +1324,18 @@ impl Game {
                         "Unexpected move or promotion"
                     );
                     let status = b.status();
+                    let jumped_two_plies = observed_own.is_none()
+                        && moves.len() == required + 1
+                        && b.side_to_move() == self.color;
                     observed_own.get_or_insert_with(Instant::now);
-                    tracing::info!(plies=moves.len(), verify_ms=verify.elapsed().as_millis() as u64,
-                        "move verified");
+                    tracing::info!(
+                        plies = moves.len(),
+                        last_move = moves.last().map(String::as_str).unwrap_or(""),
+                        verify_ms = verify.elapsed().as_millis() as u64,
+                        jumped_two_plies,
+                        fen = %b,
+                        "move verified"
+                    );
                     if status != GameStatus::Ongoing || is_chess_game_over(&s) {
                         self.moves = moves;
                         return Ok((

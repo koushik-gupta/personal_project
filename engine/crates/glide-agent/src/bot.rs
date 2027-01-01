@@ -374,6 +374,10 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
     let reply_mask = mask & !own_mask;
     if let Some(live) = observed {
         if let Some(mv) = unique_matching_reply(expected, |b| same_layout(b, live)) {
+            tracing::info!(source="observed", mask=format_args!("{mask:016x}"),
+                own_mask=format_args!("{own_mask:016x}"),
+                reply=%display_san_move(expected, mv),
+                "Chess continuation accepted");
             return Some(Progress::Reply(mv));
         }
     }
@@ -385,6 +389,10 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
         let (exact, count) = matching_replies(expected, |b| changed_squares(before, b, side) == mask);
         exact_count = count;
         if let Some(mv) = exact {
+            tracing::info!(source="exact", mask=format_args!("{mask:016x}"),
+                own_mask=format_args!("{own_mask:016x}"),
+                reply=%display_san_move(expected, mv),
+                "Chess continuation accepted");
             return Some(Progress::Reply(mv));
         }
         let (covered, count) = matching_replies(expected, |b| {
@@ -393,6 +401,20 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
         });
         covered_count = count;
         if let Some(mv) = covered {
+            // Never infer a 2-ply reply from a dirty subset mask before our own
+            // move is checkpointed; wait for the board to settle instead of premoving.
+            if own_mask != 0 && observed.is_none() {
+                tracing::info!(source="covered_deferred", mask=format_args!("{mask:016x}"),
+                    own_mask=format_args!("{own_mask:016x}"),
+                    reply_mask=format_args!("{reply_mask:016x}"),
+                    reply=%display_san_move(expected, mv),
+                    "Deferring unconfirmed 2-ply subset reply");
+                return None;
+            }
+            tracing::info!(source="covered", mask=format_args!("{mask:016x}"),
+                own_mask=format_args!("{own_mask:016x}"),
+                reply=%display_san_move(expected, mv),
+                "Chess continuation accepted");
             return Some(Progress::Reply(mv));
         }
     }
@@ -942,15 +964,15 @@ impl Game {
             self.observations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let refreshed = observe(uia,&self.cfg,self.hwnd,true).await?;
-            let tiny_shift = (r.left - self.rect.left).abs() <= 4
-                && (r.top - self.rect.top).abs() <= 4
-                && (r.right - self.rect.right).abs() <= 4
-                && (r.bottom - self.rect.bottom).abs() <= 4;
+            let rebased_board = self.baseline.is_some()
+                && r.width() >= 160
+                && r.height() >= 160
+                && (r.width() - r.height()).abs() < 12;
             let layout_board = self
                 .update(&refreshed)
                 .or_else(|| position(&refreshed, &[]))
                 .map(|(b, _, _)| b)
-                .or_else(|| (tiny_shift && self.baseline.is_some()).then(|| self.board.clone()))
+                .or_else(|| rebased_board.then(|| self.board.clone()))
                 .context("Unverified layout history")?;
             ensure!(
                 binding(&refreshed)? == self.binding
@@ -962,13 +984,13 @@ impl Game {
                 "Could not reacquire board"
             );
             self.rect = r;
-            if tiny_shift && self.baseline.is_some() {
+            if rebased_board {
                 if let Some(frame) = BoardFrame::capture(&refreshed, r) {
                     self.baseline = Some(frame);
                 }
             }
             s = refreshed;
-            tracing::info!(layout_recoveries = 1, tiny_shift, "board reacquired");
+            tracing::info!(layout_recoveries = 1, rebased_board, "board reacquired");
         }
         self.guard()?;
         tracing::info!(
@@ -1859,7 +1881,8 @@ mod frame_tests {
             let all = changed_squares(&start, &both, side);
             assert_eq!(continuation(&start, &own, side, 0, None), None);
             assert_eq!(continuation(&start, &own, side, first | 1, None), Some(Progress::Own));
-            assert_eq!(continuation(&start, &own, side, all | 1, None), Some(Progress::Reply(reply)));
+            assert_eq!(continuation(&start, &own, side, all | 1, None), None);
+            assert_eq!(continuation(&start, &own, side, all, None), Some(Progress::Reply(reply)));
             assert_eq!(continuation(&start, &own, side, all, Some(&own)), Some(Progress::Reply(reply)));
             assert_eq!(continuation(&start, &own, side, 0, Some(&own)), Some(Progress::Own));
             assert_eq!(continuation(&own, &own, side, 1, None), None);

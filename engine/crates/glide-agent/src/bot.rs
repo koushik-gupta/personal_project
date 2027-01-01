@@ -1,6 +1,6 @@
 //! Local chess using a scoped browser document and legal move replay.
 use crate::harness::{
-    chess_board_rect, is_chess_game_over, is_chess_move_number, is_chess_san_move,
+    is_chess_game_over, is_chess_move_number, is_chess_san_move,
 };
 use anyhow::{Result, ensure};
 use cozy_chess::{
@@ -114,7 +114,7 @@ fn read_grid(page: &UiSnapshot, r: Rect) -> Option<Grid> {
 }
 
 fn classify_grid(pixels: &[u8], w: usize, h: usize) -> Option<Grid> {
-    if w < 240 || h < 240 || pixels.len()!=w*h*4 {return None}
+    if w < 160 || h < 160 || pixels.len()!=w*h*4 {return None}
     let mut occupied = 0u64;
     let mut ink = [0i32;8];
     for cell in 0..64 {
@@ -181,12 +181,150 @@ fn unique_reply(board:&Board, side:Color, grid:&Grid)->Option<Move>{
     if ambiguous {None} else {found}
 }
 
-pub(crate) fn can_observe_setup(s:&UiSnapshot)->bool {
-    let Ok(game)=binding(s) else {return false};
-    let path=game.route.strip_prefix("https://www.chess.com/")
-        .or_else(|| game.route.strip_prefix("https://chess.com/"));
-    active(s) && path.is_some_and(|p| p=="play/computer" || p.starts_with("play/computer/")
-        || p.starts_with("game/computer/"))
+// Locate a board without a site name or DOM class. Look for a scan line
+// crossing seven alternating square boundaries, then verify all 64 corners.
+fn checkerboard(data:&[u8],w:usize,h:usize)->Option<(usize,usize,usize)> {
+    if w<160 || h<160 || data.len()!=4*w*h {return None}
+    let pixel=|x:usize,y:usize| {
+        let i=4*(y*w+x);
+        [data[i] as i32,data[i+1] as i32,data[i+2] as i32]
+    };
+    let diff=|a:[i32;3],b:[i32;3]|(a[0]-b[0]).abs()+(a[1]-b[1]).abs()+(a[2]-b[2]).abs();
+    let mut best:Option<(usize,usize,usize,usize)>=None;
+    for y in (1..h).step_by(3) {
+        let mut edges: Vec<usize>=Vec::new();
+        for x in 2..w {
+            if diff(pixel(x-2,y),pixel(x,y))>75 && edges.last().is_none_or(|v|x-*v>4) {
+                edges.push(x);
+            }
+        }
+        for span in edges.windows(7) {
+            let pitch=(span[6]-span[0]) as f64/6.;
+            if pitch<19. || span.windows(2).any(|p|((p[1]-p[0]) as f64-pitch).abs()>2.5){continue}
+            let size=(pitch*8.).round() as usize;
+            let left=span[0].saturating_sub(pitch.round() as usize);
+            if left+size>w || size>h {continue}
+            let dx=size/64;
+            let a=pixel(left+dx,y);
+            let b=pixel(left+size/8+dx,y);
+            if diff(a,b)<90 {continue}
+            // Fit vertical phase from the same quiet margin of each square.
+            for row in 0..8 {
+                for offset in [dx, size/8-dx] {
+                    let Some(top)=y.checked_sub(row*size/8+offset) else {continue};
+                    if top+size>h {continue}
+                    let mut score=0;
+                    for i in 0..64 {
+                        let x=left+i%8*size/8+dx;
+                        let v=pixel(x,top+i/8*size/8+dx);
+                        let other=pixel(x,top+(i/8+1)*size/8-dx);
+                        let expected=if (i%8+i/8+row)%2==0 {a}else{b};
+                        if diff(v,expected)<65 && diff(other,expected)<65 {score+=1}
+                        if i>score+11 {break}
+                    }
+                    if score==64 {return Some((left,top,size))}
+                    if score>=54 && best.is_none_or(|(prev,_,_,_)|score>prev) {
+                        best=Some((score,left,top,size));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_,x,y,size)|(x,y,size))
+}
+
+async fn observe(uia:&glide_uia::UiaEngine,cfg:&glide_core::AppConfig,hwnd:isize,reset:bool)->Result<UiSnapshot>{
+    let mut s=if reset {uia.reacquire_game().await?} else {uia.game_document().await?};
+    ensure!(s.window.hwnd==hwnd && !s.is_excluded_window &&
+        !cfg.is_app_excluded(&s.window.process_name,&s.window.title),"Chess window changed or private");
+    if chess_board_rect(&s).is_none() {
+        use glide_cursor::{capture_raw_bgra_frame,ScreenResolution,ScreenshotScope};
+        ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd),"Lost game focus");
+        let f=capture_raw_bgra_frame(ScreenResolution::P720,ScreenshotScope::Window)?;
+        let (x,y,size)=checkerboard(&f.bgra,f.width as usize,f.height as usize)
+            .context("Show the entire 8 by 8 board in the foreground")?;
+        let sx=|x:usize|f.orig_left+x as i32*f.orig_width/f.width as i32;
+        let sy=|y:usize|f.orig_top+y as i32*f.orig_height/f.height as i32;
+        let rect=Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)};
+        s.nodes.push(glide_uia::UiNode{role:"img".into(),automation_id:"local-grid".into(),rect,..Default::default()});
+        tracing::info!(bytes_captured=f.bgra.len(),"Local checkerboard detection");
+    }
+    Ok(s)
+}
+
+fn chess_board_rect(s:&UiSnapshot)->Option<Rect>{
+    s.nodes.iter().find(|n|n.automation_id=="local-grid").map(|n|n.rect)
+        .or_else(||crate::harness::chess_board_rect(s))
+        .or_else(||s.nodes.iter().find(|n|{
+            let name=format!("{} {}",n.automation_id,n.name).to_ascii_lowercase();
+            name.contains("board") && n.rect.width()>=200 && (n.rect.width()-n.rect.height()).abs()<12
+        }).map(|n|n.rect))
+}
+
+fn exposed_position(s:&UiSnapshot)->Option<Board>{
+    s.nodes.iter().filter(|n|!n.is_protected).flat_map(|n|
+        [Some(n.name.as_str()),n.value.as_deref()].into_iter().flatten()
+    ).find_map(|text|{
+        let fen=text.trim().trim_start_matches("FEN:").trim();
+        if fen.matches('/').count()!=7 {return None}
+        fen.parse::<Board>().ok()
+    })
+}
+
+fn read_fen(text:&str)->Result<(Board,Color)>{
+    let mut parts=text.trim().split_whitespace();
+    let side=match parts.next(){
+        Some("white")=>Color::White,
+        Some("black")=>Color::Black,
+        _=>anyhow::bail!("Could not read board orientation"),
+    };
+    let fen=parts.collect::<Vec<_>>().join(" ");
+    ensure!(fen.len()<128 && fen.split_whitespace().count()==6,"Incomplete board description");
+    let board=fen.parse::<Board>().map_err(|_|anyhow::anyhow!("Invalid visual chess position"))?;
+    Ok((board,side))
+}
+
+pub(crate) struct BoardRead {
+    binding:Binding,
+    rect:Rect,
+    grid:Grid,
+    epoch:u64,
+    generation:u64,
+}
+
+impl BoardRead {
+    pub async fn capture(uia:&glide_uia::UiaEngine,cfg:&glide_core::AppConfig,hwnd:isize,hub:&SteeringHub)
+        ->Result<(Self,String)> {
+        let epoch=hub.cancel_epoch();
+        let generation=hub.intent_generation();
+        let page=observe(uia,cfg,hwnd,true).await?;
+        let binding=binding(&page)?;
+        let rect=chess_board_rect(&page).context("Board moved")?;
+        ensure!(active(&page) && !hub.is_cancelled() && !hub.is_paused(),"Game no longer active");
+        uia.game_target(&page,rect.center(),false).await?;
+        let grid=read_grid(&page,rect).context("Wait for the pieces to settle")?;
+        ensure!((2..=32).contains(&grid.occupied.count_ones()),"No readable chess pieces");
+        let shot=glide_cursor::capture_screenshot(glide_cursor::ScreenResolution::P720,
+            glide_cursor::ScreenshotScope::Region{left:rect.left,top:rect.top,width:rect.width(),height:rect.height()},&[])?;
+        ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd)
+            && (shot.orig_left,shot.orig_top,shot.orig_width,shot.orig_height)==(rect.left,rect.top,rect.width(),rect.height())
+            && epoch==hub.cancel_epoch() && generation==hub.intent_generation(),"Game changed before recognition");
+        Ok((Self{binding,rect,grid,epoch,generation},shot.base64_data))
+    }
+
+    pub async fn attach(self,text:&str,uia:&glide_uia::UiaEngine,hub:&SteeringHub,
+        signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig)->Result<Game>{
+        let (board,color)=read_fen(text)?;
+        let page=observe(uia,cfg,self.binding.hwnd,true).await?;
+        ensure!(self.epoch==hub.cancel_epoch() && self.generation==hub.intent_generation()
+            && !hub.is_cancelled() && !hub.is_paused() && active(&page)
+            && binding(&page)?==self.binding && chess_board_rect(&page)==Some(self.rect),"Game changed during recognition");
+        let now=read_grid(&page,self.rect).context("Board obscured")?;
+        ensure!(self.grid.occupied==now.occupied && matches_grid(&board,color,&now)
+            && orientation(&page,self.rect,&board,Some(color))?==color,"Recognized position disagrees with the board");
+        let history=vec![board.hash()];
+        Game::build(&page,hub,signal,cfg,self.binding,self.rect,board,Vec::new(),history,color,true)
+    }
 }
 
 fn numbered(label:&str)->bool{
@@ -371,6 +509,7 @@ pub(crate) struct Game {
     board: Board,
     history: Vec<u64>,
     rect: Rect,
+    imported: bool,
 }
 
 fn full_history(page:&UiSnapshot)->Option<(Board,Vec<String>,Vec<u64>)>{
@@ -444,13 +583,13 @@ impl Game {
         signal: Option<glide_uia::UiaChangeSignal>,
         cfg: &glide_core::AppConfig,
     ) -> Result<Self> {
-        let page = uia.reacquire_game().await?;
+        let page = observe(uia,cfg,s.window.hwnd,true).await?;
         let first=Self::from_document(s,page.clone(),hub,signal.clone(),cfg);
         if first.as_ref().err().is_none_or(|e|!e.is::<MissingPosition>()) {return first}
         // Edge can expose the panel before the board has settled.
         tokio::time::sleep(Duration::from_millis(220)).await;
         ensure!(!hub.is_cancelled() && !hub.is_paused(),"Interrupted game");
-        let fresh=uia.reacquire_game().await?;
+        let fresh=observe(uia,cfg,s.window.hwnd,true).await?;
         ensure!(binding(&page)?==binding(&fresh)?,"Chess document changed");
         Self::from_document(s,fresh,hub,signal,cfg)
     }
@@ -467,11 +606,33 @@ impl Game {
         ensure!(active(&page), "Chess board inactive or game over");
         let rect = chess_board_rect(&page).context("Board not found")?;
 
+        if let Some(board)=exposed_position(&page) {
+            if let Some(grid)=read_grid(&page,rect) {
+                let white=matches_grid(&board,Color::White,&grid);
+                let black=matches_grid(&board,Color::Black,&grid);
+                let known=match (white,black){
+                    (true,false)=>Some(Color::White),(false,true)=>Some(Color::Black),
+                    _=>None,
+                };
+                if let Ok(color)=orientation(&page,rect,&board,known) {
+                    if matches_grid(&board,color,&grid) {
+                        let history=vec![board.hash()];
+                        return Self::build(&page,hub,signal,cfg,binding,rect,board,Vec::new(),history,color,true);
+                    }
+                }
+            }
+        }
         let complete=full_history(&page);
         let (board, moves, history) = complete.ok_or(MissingPosition)?;
-        let color=verified_side(&page,rect,&board)?;
-        tracing::info!(plies=moves.len(),source=if has_rows(&page) {"moves"} else {"opening"},?color,"Local chess position acquired");
+        let color=verified_side(&page,rect,&board).map_err(|_|MissingPosition)?;
+        Self::build(&page,hub,signal,cfg,binding,rect,board,moves,history,color,false)
+    }
+
+    fn build(page:&UiSnapshot,hub:&SteeringHub,signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig,
+        binding:Binding,rect:Rect,board:Board,moves:Vec<String>,history:Vec<u64>,color:Color,imported:bool)->Result<Self>{
+        tracing::info!(plies=moves.len(),source=if imported {"position"} else if has_rows(page) {"moves"} else {"opening"},?color,"Local chess position acquired");
         Ok(Self {
+            imported,
             recoveries:Default::default(),
             observations: std::sync::atomic::AtomicUsize::new(1),
             gate: GameGate::new(Category::TurnBased,&page, hub),
@@ -526,7 +687,7 @@ impl Game {
         self.observations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = Instant::now();
-        let mut s = uia.game_document().await?;
+        let mut s = observe(uia,&self.cfg,self.hwnd,false).await?;
         ensure!(
             !self
                 .cfg
@@ -541,7 +702,7 @@ impl Game {
             self.guard()?;
             self.observations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let refreshed = uia.reacquire_game().await?;
+            let refreshed = observe(uia,&self.cfg,self.hwnd,true).await?;
             ensure!(
                 binding(&refreshed)? == self.binding
                     && !self
@@ -564,6 +725,11 @@ impl Game {
     }
     fn update(&self, s: &UiSnapshot) -> Option<(Board, Vec<String>, Vec<u64>)> {
         let t = Instant::now();
+        if self.imported {
+            let r=chess_board_rect(s)?;
+            return matches_grid(&self.board,self.color,&read_grid(s,r)?)
+                .then(||(self.board.clone(),self.moves.clone(),self.history.clone()));
+        }
         let moves = parse_history(
             s.nodes
                 .iter()
@@ -592,7 +758,7 @@ impl Game {
     }
     fn visual_progress(&self,s:&UiSnapshot,own:Option<Move>,expected:&Board)
         -> Option<(Board,Vec<String>,Vec<u64>)> {
-        if has_rows(s) {return None}
+        if !self.imported && has_rows(s) {return None}
         let grid=read_grid(s,self.rect)?;
         let mut moves=self.moves.clone();
         let mut history=self.history.clone();
@@ -614,10 +780,11 @@ impl Game {
         let (_,first,_)=full_history(s).context("recovery.missing_prefix")?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.guard()?;
-        let fresh=uia.reacquire_game().await?;
+        let fresh=observe(uia,&self.cfg,self.hwnd,true).await?;
         ensure!(binding(&fresh)?==self.binding && !self.cfg.is_app_excluded(&fresh.window.process_name,&fresh.window.title) && chess_board_rect(&fresh)==Some(self.rect),"recovery.binding_changed");
         let (board,moves,history)=full_history(&fresh).context("recovery.incomplete_replay")?;
         ensure!(moves==first && active(&fresh) && verified_side(&fresh,self.rect,&board)?==self.color,"recovery.unstable");
+        self.imported=false;
         self.table=Arc::new(parking_lot::Mutex::new(Search::new()));
         self.predicted=None;
         (self.board,self.moves,self.history)=(board,moves,history);
@@ -733,8 +900,8 @@ impl Game {
             );
             let verify = Instant::now();
             let s = self.read(uia).await?;
-            let mut progress=self.update(&s);
-            if progress.as_ref().is_none_or(|(_,m,_)|m.len()<=self.moves.len()) && !has_rows(&s) {
+            let mut progress=if self.imported {None} else {self.update(&s)};
+            if progress.as_ref().is_none_or(|(_,m,_)|m.len()<=self.moves.len()) && (self.imported || !has_rows(&s)) {
                 if let Some(candidate)=self.visual_progress(&s,mv,&expected) {
                     // A transient animation cannot authorize a second move.
                     tokio::time::sleep(Duration::from_millis(55)).await;
@@ -746,12 +913,12 @@ impl Game {
             }
             if !rescanned && started.elapsed()>Duration::from_millis(1100) && progress.as_ref().is_none_or(|(_,m,_)|m.len()<=required){
                 self.guard()?;
-                let full=uia.reacquire_game().await?;
+                let full=observe(uia,&self.cfg,self.hwnd,true).await?;
                 ensure!(binding(&full)?==self.binding && !self.cfg.is_app_excluded(&full.window.process_name,&full.window.title),"recovery.binding_changed");
                 rescanned=true;
                 continue;
             }
-            if progress.is_none() && (mv.is_none()||observed_own.is_some()) && full_history(&s).is_some(){
+            if !self.imported && progress.is_none() && (mv.is_none()||observed_own.is_some()) && full_history(&s).is_some(){
                 drop(ponder);
                 return Ok((self.recover(uia,&s).await?,None));
             }
@@ -999,6 +1166,8 @@ pub(crate) enum Route {
 }
 pub(crate) fn chess_surface(s:&UiSnapshot)->bool{
  let title=s.window.title.to_ascii_lowercase();
+ if s.window.process_name.to_ascii_lowercase().contains("chess") || exposed_position(s).is_some() {return true}
+ if s.nodes.iter().any(|n|n.automation_id.to_ascii_lowercase().contains("chessboard") || n.name.eq_ignore_ascii_case("chess board")) {return true}
  title.contains("chess")||s.nodes.iter().filter(|n|n.role=="doc").any(|n|{
  let url=n.value.as_deref().unwrap_or("").to_ascii_lowercase();
  url.contains("chess.com")||url.contains("lichess.org")
@@ -1051,10 +1220,11 @@ pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
         return Route::Desktop;
     }
     let has = |w: &str| words.contains(&w);
-    let board_command = page && matches!(words.as_slice(),
+    let intent=words.iter().copied().filter(|w|!matches!(*w,"please"|"uh"|"glide"|"hey")).collect::<Vec<_>>();
+    let board_command = page && matches!(intent.as_slice(),
         ["play"] | ["play","now"] | ["start","playing"] | ["play","it"] | ["play","for","me"] | ["play","this","game"] | ["play","the","game"] |
         ["continue","playing"] | ["continue","the","game"] | ["continue","this","game"]);
-    if requested(goal) || board_command || (page && g.ends_with("continue this game") && !has("not") && !has("don")) {
+    if requested(goal) || board_command {
         return Route::Board;
     }
     if (page || has("chess")) && (has("hint") || has("suggest") || has("analyze")
@@ -1214,5 +1384,47 @@ mod edge_replay {
             assert_eq!(unique_reply(&board,side,&after),Some(mv));
             assert!(unique_reply(&board,side,&grid).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod position_import {
+    use super::*;
+    #[test]
+    fn arbitrary_position_and_orientation() {
+        let (b,c)=read_fen("black 8/8/8/8/2k5/8/5K2/4R3 b - - 0 41").unwrap();
+        assert_eq!(c,Color::Black);
+        assert_eq!(b.side_to_move(),Color::Black);
+        assert_eq!(b.occupied().len(),3);
+        assert!(read_fen("white 8/8/8/8/8/8/8/8 w - - 0 1").is_err());
+        assert!(read_fen("click on a square").is_err());
+    }
+
+    #[test]
+    fn exposed_fen_does_not_need_move_history() {
+        let mut s=UiSnapshot::default();
+        s.nodes.push(glide_uia::UiNode{
+            role:"text".into(),name:"FEN: 8/8/8/8/2k5/8/5K2/4R3 b - - 0 41".into(),
+            ..Default::default()
+        });
+        assert!(exposed_position(&s).is_some());
+        assert_eq!(route("Please continue this game.",Some(&s)),Route::Board);
+        assert_eq!(route("close this tab",Some(&s)),Route::Desktop);
+        s.nodes[0].is_protected=true;
+        assert!(exposed_position(&s).is_none());
+    }
+
+    #[test]
+    fn locate_offset_board_without_window_title() {
+        let mut data=vec![100u8;480*420*4];
+        assert!(checkerboard(&data,480,420).is_none());
+        for y in 45..365 {
+            for x in 72..392 {
+                let i=(y*480+x)*4;
+                data[i..i+3].fill(if ((x-72)/40+(y-45)/40)%2==0 {210} else {60});
+            }
+        }
+        let (x,y,size)=checkerboard(&data,480,420).unwrap();
+        assert!(x.abs_diff(72)<6 && y.abs_diff(45)<6 && size.abs_diff(320)<6);
     }
 }

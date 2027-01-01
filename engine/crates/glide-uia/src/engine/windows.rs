@@ -122,6 +122,12 @@ impl Backend {
             let walker = self.automation.RawViewWalker()?;
             for _ in 0..64 {
                 anyhow::ensure!(!e.CurrentIsPassword()?.as_bool(), "Protected target");
+                if url.starts_with("native://") && self.automation.CompareElements(doc,&e)?.as_bool() {
+                    anyhow::ensure!(GetForegroundWindow()==as_hwnd(hwnd)
+                        && self.automation.CompareElements(doc,&self.automation.ElementFromHandle(as_hwnd(hwnd))?)?.as_bool(),
+                        "Native game lost focus");
+                    return Ok(());
+                }
                 if e.CurrentControlType()? == UIA_DocumentControlTypeId {
                     let active = e.BuildUpdatedCache(&self.cache_req)?;
                     anyhow::ensure!(
@@ -167,19 +173,32 @@ impl Backend {
         unsafe {
             let hwnd = GetForegroundWindow();
             let window = window_info_from_hwnd(hwnd, true);
-            let exe = window.process_name.to_ascii_lowercase();
-            anyhow::ensure!(
-                matches!(
-                    exe.trim_end_matches(".exe"),
-                    "msedge" | "chrome" | "brave" | "firefox" | "opera" | "vivaldi" | "chromium"
-                ),
-                "Unsupported browser"
-            );
-            anyhow::ensure!(
-                !hwnd.0.is_null() && super::is_browser_process(&window.process_name),
-                "Foreground browser required"
-            );
+            anyhow::ensure!(!hwnd.0.is_null() && !is_self_window(&window), "Game window required");
             let root = self.automation.ElementFromHandle(hwnd)?;
+            if !super::is_browser_process(&window.process_name) {
+                // Native boards have no browser Document element. Bind the hit test to
+                // the live top-level window and keep its actual UIA controls.
+                let mut scratch = HashMap::new();
+                let mut page = capture_window_snapshot(&self.automation, &self.cache_req,
+                    hwnd, 240, &mut scratch, &mut self.woken_hwnds)?;
+                anyhow::ensure!(GetForegroundWindow()==hwnd && !page.is_excluded_window &&
+                    !page.nodes.iter().any(|n| n.is_protected || n.dialog_title.is_some() || n.role=="doc"),
+                    "Private, embedded or obscured game");
+                if !self.game_doc.as_ref().is_some_and(|old|
+                    self.automation.CompareElements(old,&root).is_ok_and(|v|v.as_bool())) {
+                    self.game_id+=1;
+                }
+                self.game_doc=Some(root);
+                self.game_regions.clear();
+                self.game_children.clear();
+                self.move_tail=None;
+                page.nodes.insert(0,UiNode{
+                    id:format!("page-{}",self.game_id),role:"doc".into(),
+                    value:Some(format!("native://{}",window.hwnd)),rect:window.rect,
+                    ..Default::default()
+                });
+                return Ok(page);
+            }
             let walker = self.automation.RawViewWalker()?;
             let doc=if targeted{
                 let old=self.game_doc.as_ref().context("No cached game")?;

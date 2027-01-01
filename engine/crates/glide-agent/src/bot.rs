@@ -468,15 +468,69 @@ fn checkerboard(data:&[u8],w:usize,h:usize)->Option<(usize,usize,usize)> {
                         if diff(v,expected)<65 && diff(other,expected)<65 {score+=1}
                         if i>score+11 {break}
                     }
-                    if score==64 {return Some((left,top,size))}
                     if score>=54 && best.is_none_or(|(prev,_,_,_)|score>prev) {
                         best=Some((score,left,top,size));
+                    }
+                    if score==64 {
+                        let snapped = snap_board_top(&pixel, &diff, w, h, left, top, size);
+                        return Some((left, snapped, size));
                     }
                 }
             }
         }
     }
-    best.map(|(_,x,y,size)|(x,y,size))
+    best.map(|(_,x,y,size)|(x, snap_board_top(&pixel, &diff, w, h, x, y, size), size))
+}
+
+// Refine `top` to the actual horizontal square boundaries using the median
+// across all 7 internal row edges so changing one square cannot shift the crop.
+fn snap_board_top(
+    pixel: &impl Fn(usize, usize) -> [i32; 3],
+    diff: &impl Fn([i32; 3], [i32; 3]) -> i32,
+    _w: usize,
+    h: usize,
+    left: usize,
+    top: usize,
+    size: usize,
+) -> usize {
+    let step = size / 8;
+    if step < 4 || h <= size {
+        return top;
+    }
+    let dx = (size / 64).max(1);
+    let mut estimates = Vec::with_capacity(7);
+    for r in 1..8 {
+        let est = top + r * size / 8;
+        let lo = est.saturating_sub(step / 2).max(1);
+        let hi = (est + step / 2).min(h.saturating_sub(2));
+        let mut best_y = None;
+        for y in lo..=hi {
+            let mut votes = 0usize;
+            let mut total = 0i32;
+            for c in 0..8 {
+                let x = left + c * size / 8 + dx;
+                let d = diff(pixel(x, y - 1), pixel(x, y + 1));
+                if d > 60 {
+                    votes += 1;
+                    total += d;
+                }
+            }
+            if votes >= 4 && best_y.is_none_or(|(pv, pt, _)| (votes, total) > (pv, pt)) {
+                best_y = Some((votes, total, y));
+            }
+        }
+        if let Some((_, _, y)) = best_y
+            && let Some(cand_top) = y.checked_sub(r * size / 8)
+            && cand_top + size <= h
+        {
+            estimates.push(cand_top);
+        }
+    }
+    if estimates.is_empty() {
+        return top;
+    }
+    estimates.sort_unstable();
+    estimates[estimates.len() / 2]
 }
 
 async fn observe(uia:&glide_uia::UiaEngine,cfg:&glide_core::AppConfig,hwnd:isize,reset:bool)->Result<UiSnapshot>{
@@ -1867,6 +1921,15 @@ mod position_import {
         }
         let (x,y,size)=checkerboard(&data,480,420).unwrap();
         assert!(x.abs_diff(72)<6 && y.abs_diff(45)<6 && size.abs_diff(320)<6);
+        // Occluding the top row (like a piece landing on a8) must not shift `top`.
+        for py in 45..60 {
+            for px in 72..392 {
+                let i=(py*480+px)*4;
+                data[i..i+3].fill(30);
+            }
+        }
+        let (x2,y2,size2)=checkerboard(&data,480,420).unwrap();
+        assert_eq!((x2,y2,size2),(x,y,size));
     }
 }
 

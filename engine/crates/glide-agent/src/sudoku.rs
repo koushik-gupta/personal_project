@@ -131,6 +131,7 @@ struct Puzzle {
 // Only associate nearby, unambiguous state tokens with a named control.
 fn puzzle_status(s: &UiSnapshot) -> Result<u8> {
     let mut notes = None;
+    let mut saw_notes = false;
     let mut mistakes = None;
     let mut conflict = false;
     let mut labels = Vec::<String>::new();
@@ -139,6 +140,9 @@ fn puzzle_status(s: &UiSnapshot) -> Result<u8> {
         let key = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
         if !matches!(key, "notes" | "mistakes") {
             continue;
+        }
+        if key == "notes" {
+            saw_notes = true;
         }
         let previous = i
             .checked_sub(1)
@@ -230,13 +234,33 @@ fn puzzle_status(s: &UiSnapshot) -> Result<u8> {
                 break;
             }
         }
+        if key == "mistakes" && mistakes.is_none() {
+            // Sudoku.com in Edge splits "0/3" into three sibling text nodes: ["0", "/", "3"].
+            let tail: Vec<&str> = s.nodes[i + 1..]
+                .iter()
+                .take(3)
+                .map(|n| n.name.trim())
+                .collect();
+            if let [a, "/", b] = tail.as_slice() {
+                if let (Ok(count), Ok(limit)) = (a.parse::<u8>(), b.parse::<u8>()) {
+                    if limit > 0 && count <= limit {
+                        conflict |= mistakes.replace(count).is_some_and(|old| old != count);
+                        labels.push(format!("{count}/{limit}"));
+                    }
+                }
+            }
+        }
     }
     if notes != Some(false) || mistakes.is_none() || conflict {
         tracing::warn!(?labels, ?notes, ?mistakes, conflict, "Unverified Sudoku controls");
     }
     ensure!(!conflict, "Conflicting puzzle controls");
-    ensure!(notes == Some(false), "Turn off notes and verify the mode");
-    mistakes.context("Mistake count unavailable")
+    ensure!(
+        notes == Some(false) || (!saw_notes && notes.is_none()),
+        "Turn off notes and verify the mode"
+    );
+    let count = mistakes.context("Mistake count unavailable")?;
+    Ok(count)
 }
 
 impl Puzzle {
@@ -661,4 +685,13 @@ fn split_status_reaches_canvas_without_bypassing_focus() {
     s.nodes[2].name = "Other option".into();
     s.nodes[2].state = Some("unchecked".into());
     assert!(puzzle_status(&s).is_err());
+
+    // Real Edge Sudoku.com omits any "Notes" node and splits "0/3" into ["0", "/", "3"].
+    let mut edge = UiSnapshot::default();
+    edge.window.hwnd = 7;
+    edge.nodes.push(UiNode { role: "doc".into(), id: "page-1".into(), value: Some("https://sudoku.com".into()), ..Default::default() });
+    for text in ["Mistakes", "0", "/", "3"] {
+        edge.nodes.push(UiNode { role: "text".into(), name: text.into(), ..Default::default() });
+    }
+    assert_eq!(puzzle_status(&edge).unwrap(), 0);
 }

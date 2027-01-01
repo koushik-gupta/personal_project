@@ -1190,9 +1190,21 @@ impl AgentHarness {
                             bot_game = Some(game)
                         }
                         Err(e) => {
-                            tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
-                            final_summary = e.to_string();
-                            break;
+                            // If the page is a verified computer/bot route, log why the fast local
+                            // engine couldn't attach and fall through to the normal agent (like `main`)
+                            // instead of hard-blocking the game.
+                            if crate::bot::is_computer_route(last_snap.as_ref()) {
+                                tracing::warn!(
+                                    game_mode = "computer_chess",
+                                    local_eligible = false,
+                                    rejection_reason = %e,
+                                    "Local bot engine unavailable; falling back to agent"
+                                );
+                            } else {
+                                tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
+                                final_summary = e.to_string();
+                                break;
+                            }
                         }
                     }
                 }
@@ -2407,13 +2419,16 @@ impl AgentHarness {
                 }
             }
 
-            // A failed/uncertain game must never cross the provider boundary.
+            // A failed/uncertain game must never cross the provider boundary,
+            // except verified computer/bot pages where the fast local engine
+            // fell back cleanly to the normal agent (matching `main`).
             match crate::bot::route(&input.text, last_snap.as_ref()) {
                 crate::bot::Route::Ignore => {
                     final_summary.clear();
                     break;
                 }
                 crate::bot::Route::Desktop => {}
+                crate::bot::Route::Board if crate::bot::is_computer_route(last_snap.as_ref()) => {}
                 _ => {
                     final_summary = "Chess assistance requires a verified computer opponent.".into();
                     break;

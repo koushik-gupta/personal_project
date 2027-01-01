@@ -850,6 +850,48 @@ pub(crate) enum PageKind {
     HumanOrUnknown,
 }
 
+/// True when the active foreground document URL is explicitly a Chess.com computer/bot page
+/// (`/play/computer`, `/play/computer/<bot-slug>`, or `/game/computer/<digits>`).
+/// Strictly false for `/game/live`, `/game/daily`, `/play/online`, and Lichess.
+pub(crate) fn is_computer_route(s: Option<&UiSnapshot>) -> bool {
+    let Some(s) = s else {
+        return false;
+    };
+    s.nodes.iter().any(|n| {
+        if n.role != "doc" {
+            return false;
+        }
+        let Some(url) = n.value.as_deref() else {
+            return false;
+        };
+        let clean = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let Some(path) = clean
+            .strip_prefix("https://www.chess.com/")
+            .or_else(|| clean.strip_prefix("https://chess.com/"))
+        else {
+            return false;
+        };
+        if path == "play/computer" {
+            return true;
+        }
+        if let Some(slug) = path.strip_prefix("play/computer/") {
+            return !slug.is_empty()
+                && !slug.contains('/')
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        }
+        if let Some(id) = path.strip_prefix("game/computer/") {
+            return !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    })
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Route {
     Board,

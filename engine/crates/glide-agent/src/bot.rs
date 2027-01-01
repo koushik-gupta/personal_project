@@ -8,6 +8,9 @@ use cozy_chess::{
     Board, Color, GameStatus, Move,
     util::{display_san_move, display_uci_move, parse_san_move},
 };
+use crate::search::{Ponder, Search};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) fn requested(goal: &str) -> bool {
@@ -73,10 +76,10 @@ fn active(s: &UiSnapshot) -> bool {
 }
 
 /// Preserve a previously verified prefix only when visible rows still overlap it.
-fn replay<'a>(
+fn parse_history<'a>(
     names: impl Iterator<Item = &'a str>,
     previous: &[String],
-) -> Option<(Board, Vec<String>, Vec<u64>)> {
+) -> Option<Vec<String>> {
     let mut entries = Vec::new();
     let mut expecting = None;
     let mut initial = false;
@@ -112,9 +115,26 @@ fn replay<'a>(
     if expecting == Some(2) || (entries.is_empty() && !initial) || !entries.starts_with(previous) {
         return None;
     }
-    let mut board = Board::default();
-    let mut hashes = vec![board.hash()];
-    for san in &entries {
+    Some(entries)
+}
+
+fn replay<'a>(
+    names: impl Iterator<Item = &'a str>,
+    previous: &[String],
+) -> Option<(Board, Vec<String>, Vec<u64>)> {
+    let entries = parse_history(names, previous)?;
+    let board = Board::default();
+    let hashes = vec![board.hash()];
+    advance(board, hashes, entries)
+}
+
+// The parser has already checked exact overlap with the verified prefix.
+fn advance(
+    mut board: Board,
+    mut hashes: Vec<u64>,
+    entries: Vec<String>,
+) -> Option<(Board, Vec<String>, Vec<u64>)> {
+    for san in entries.get(hashes.len().checked_sub(1)?..)? {
         let mv = parse_san_move(&board, &san.replace('0', "O")).ok()?;
         if !board.is_legal(mv) {
             return None;
@@ -132,6 +152,8 @@ pub(crate) struct Game {
     board: Board,
     history: Vec<u64>,
     rect: Rect,
+    search: Arc<Mutex<Search>>,
+    predicted: Option<Move>,
 }
 
 fn position(s: &UiSnapshot, previous: &[String]) -> Option<(Board, Vec<String>, Vec<u64>)> {
@@ -167,14 +189,27 @@ impl Game {
             board,
             history,
             rect,
+            search: Arc::new(Mutex::new(Search::new())),
+            predicted: None,
         })
     }
 
-    pub fn next(&self) -> Option<Move> {
+    pub fn next(&mut self) -> Option<Move> {
         if self.board.side_to_move() != self.color {
             return None;
         }
-        crate::search::choose(&self.board, &self.history, Duration::from_millis(65))
+        if let Some(mv) = self.predicted.take().filter(|m| self.board.is_legal(*m)) {
+            return Some(mv);
+        }
+        let mut search = self.search.lock();
+        let mv = search.pick(
+            &self.board,
+            &self.history,
+            Duration::from_millis(65),
+            Arc::default(),
+        );
+        tracing::debug!(depth = search.depth, tt_hit_rate = search.rate(), "Local chess search");
+        mv
     }
     pub fn label(&self, mv: Move) -> String {
         display_san_move(&self.board, mv).to_string()
@@ -213,13 +248,23 @@ impl Game {
             required += 1;
         }
         let started = Instant::now();
+        let mut path = self.history.clone();
+        if mv.is_some() {
+            path.push(expected.hash());
+        }
+        let ponder = Ponder::start(self.search.clone(), expected.clone(), path);
         loop {
             let s = uia.snapshot_foreground(240).await?;
             ensure!(
                 s.window.hwnd == self.hwnd && computer(&s),
                 "Computer board left the foreground."
             );
-            if let Some((b, moves, history)) = position(&s, &self.moves) {
+            let rows = s.nodes.iter()
+                .filter(|n| n.role == "text")
+                .map(|n| n.name.as_str());
+            let update = parse_history(rows, &self.moves)
+                .and_then(|entries| advance(self.board.clone(), self.history.clone(), entries));
+            if let Some((b, moves, history)) = update {
                 if moves.len() >= required {
                     ensure!(
                         history[required] == expected.hash(),
@@ -242,6 +287,7 @@ impl Game {
                             chess_board_rect(&s) == Some(self.rect),
                             "Board layout changed."
                         );
+                        self.predicted = ponder.finish(&b, &history);
                         self.board = b;
                         self.moves = moves;
                         self.history = history;
@@ -261,6 +307,16 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_matches_full_replay() {
+        let (board, prefix, hashes) = replay("1. e4 e5 2. Nf3".split_whitespace(), &[]).unwrap();
+        let entries = parse_history("2. Nf3 Nc6 3. Bb5".split_whitespace(), &prefix).unwrap();
+        let updated = advance(board, hashes, entries).unwrap();
+        let full = replay("1. e4 e5 2. Nf3 Nc6 3. Bb5".split_whitespace(), &[]).unwrap();
+        assert_eq!(updated, full);
+        assert!(parse_history("2. Bc4 Nc6".split_whitespace(), &prefix).is_none());
+    }
+
     #[test]
     fn dia_rehearsal_replays_and_continues_after_scrolling() {
         let (b,moves,hashes)=replay("1. e4 e6 2. d4 g6 3. Bc4 b6 4. Nf3 Bc5 5. dxc5 a5 6. Qd4 Nf6 7. Bg5 Rg8 8. Bxf6 b5 9. Bxd8 Kxd8 10. Qf6+ Ke8 11. Qxf7+ Kxf7 12. Bxb5 Ke8".split_whitespace(),&[]).unwrap();

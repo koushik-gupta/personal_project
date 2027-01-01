@@ -76,27 +76,44 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         .or_else(|| url.strip_prefix("https://chess.com/"))
         .context("Untrusted chess origin")?;
     let path = route.strip_suffix('/').unwrap_or(route);
-    let id = if path == "play/computer" {
-        // Real Edge `/play/computer` sessions often omit a `game-id-*` automation id.
-        // Fall back to a stable route-scoped id while keeping `/game/live`, `/game/daily`,
-        // `/play/online`, and Lichess strictly blocked.
+    let bot_slug = if path == "play/computer" {
+        Some("play-computer")
+    } else if let Some(slug) = path.strip_prefix("play/computer/") {
+        if !slug.is_empty()
+            && !slug.contains('/')
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            Some(slug)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let is_play_computer = bot_slug.is_some();
+    let id = if let Some(fallback_id) = bot_slug {
+        // Real Edge `/play/computer` and `/play/computer/<bot-slug>` sessions often omit
+        // a `game-id-*` automation id. Fall back to a stable route-scoped id while keeping
+        // `/game/live`, `/game/daily`, `/play/online`, and Lichess strictly blocked.
         s.nodes
             .iter()
             .find_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .unwrap_or("play-computer")
+            .unwrap_or(fallback_id)
     } else {
         path.strip_prefix("game/computer/")
             .context("Human or unknown chess route")?
     };
     ensure!(
-        id == "play-computer" || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+        is_play_computer || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         "Invalid computer game ID"
     );
     ensure!(
         s.nodes
             .iter()
             .filter_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .all(|v| id == "play-computer" || v == id),
+            .all(|v| is_play_computer || v == id),
         "Conflicting game identifiers"
     );
     let board = chess_board_rect(s).context("No board geometry")?;
@@ -127,10 +144,11 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         let name = n.name.clone();
         ensure!(explicit_bots.all(|m| m.name == name), "Conflicting opponents");
         name
-    } else if id == "play-computer" {
-        // On `/play/computer`, Chess.com bots use character names (e.g. "Fhork", "Grook", "Martin")
-        // without literally containing "bot"/"computer" in the avatar label.
-        "computer".to_string()
+    } else if is_play_computer {
+        // On `/play/computer` and `/play/computer/<bot-slug>`, Chess.com bots use character names
+        // (e.g. "Fhork", "Grook", "Martin", "Dark-Square-Knight-BOT") without always literally
+        // containing "bot"/"computer" in the avatar label.
+        bot_slug.unwrap_or("computer").to_string()
     } else {
         anyhow::bail!("No independent computer opponent badge");
     };
@@ -1062,6 +1080,11 @@ mod safety {
         let mut s = page("https://www.chess.com/play/computer");
         // Real Edge `/play/computer` sessions omit `game-id-*`, so fall back cleanly to "play-computer".
         assert_eq!(binding(&s).unwrap().id, "play-computer");
+        s.nodes[0].value = Some("https://www.chess.com/play/computer/Dark-Square-Knight-BOT".into());
+        assert_eq!(binding(&s).unwrap().id, "Dark-Square-Knight-BOT");
+        s.nodes[0].value = Some("https://www.chess.com/play/computer/Dark-Square-Knight-BOT/extra".into());
+        assert!(binding(&s).is_err());
+        s.nodes[0].value = Some("https://www.chess.com/play/computer".into());
         s.nodes[1].automation_id = "game-id-42".into();
         let setup = binding(&s).unwrap();
         assert_eq!(setup.id, "42");

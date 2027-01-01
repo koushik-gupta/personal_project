@@ -942,18 +942,33 @@ impl Game {
             self.observations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let refreshed = observe(uia,&self.cfg,self.hwnd,true).await?;
+            let tiny_shift = (r.left - self.rect.left).abs() <= 4
+                && (r.top - self.rect.top).abs() <= 4
+                && (r.right - self.rect.right).abs() <= 4
+                && (r.bottom - self.rect.bottom).abs() <= 4;
+            let layout_board = self
+                .update(&refreshed)
+                .or_else(|| position(&refreshed, &[]))
+                .map(|(b, _, _)| b)
+                .or_else(|| (tiny_shift && self.baseline.is_some()).then(|| self.board.clone()))
+                .context("Unverified layout history")?;
             ensure!(
                 binding(&refreshed)? == self.binding
                     && !self
                         .cfg
                         .is_app_excluded(&refreshed.window.process_name, &refreshed.window.title)
                     && chess_board_rect(&refreshed) == Some(r)
-                    && orientation(&refreshed,r,&self.update(&refreshed).or_else(||position(&refreshed,&[])).context("Unverified layout history")?.0,Some(self.color))?==self.color,
+                    && orientation(&refreshed, r, &layout_board, Some(self.color))? == self.color,
                 "Could not reacquire board"
             );
             self.rect = r;
+            if tiny_shift && self.baseline.is_some() {
+                if let Some(frame) = BoardFrame::capture(&refreshed, r) {
+                    self.baseline = Some(frame);
+                }
+            }
             s = refreshed;
-            tracing::info!(layout_recoveries = 1, "board reacquired");
+            tracing::info!(layout_recoveries = 1, tiny_shift, "board reacquired");
         }
         self.guard()?;
         tracing::info!(

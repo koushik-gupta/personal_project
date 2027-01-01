@@ -305,7 +305,7 @@ async fn settle<F: std::future::Future<Output = Result<Observation>>>(
                     return Ok((candidate, page, bounds));
                 }
             }
-            Err(e) if e.is::<canvas::Unreadable>() => {
+            Err(e) if e.is::<canvas::Unreadable>() || e.to_string().contains("0x80040201") => {
                 tracing::debug!(attempt, error=%e, "Waiting for readable puzzle");
             }
             Err(e) => return Err(e),

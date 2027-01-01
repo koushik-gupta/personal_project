@@ -160,6 +160,7 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         opponent,
     })
 }
+#[allow(dead_code)]
 fn computer(s: &UiSnapshot) -> bool {
     binding(s).is_ok()
 }
@@ -227,15 +228,32 @@ fn side(s: &UiSnapshot) -> Option<Color> {
 }
 
 fn active(s: &UiSnapshot) -> bool {
-    computer(s)
-        && s.nodes
+    let Ok(b) = binding(s) else {
+        return false;
+    };
+    if is_chess_game_over(s)
+        || s.nodes
             .iter()
-            .any(|n| n.role == "btn" && n.name == "Resign" && n.is_enabled)
-        && !s
-            .nodes
-            .iter()
-            .any(|n| n.role == "btn" && n.name == "Cancel")
-        && !is_chess_game_over(s)
+            .any(|n| n.role == "btn" && n.name.eq_ignore_ascii_case("Cancel"))
+    {
+        return false;
+    }
+    let has_resign = s.nodes.iter().any(|n| {
+        n.role == "btn" && n.is_enabled && n.name.to_ascii_lowercase().contains("resign")
+    });
+    if has_resign {
+        return true;
+    }
+    // On Chess.com `/play/computer` and `/play/computer/<bot-slug>` in Edge,
+    // the Resign button may be icon-only or labelled differently in UIA.
+    // Allow if the game is clearly not on the pre-game "Play" screen.
+    if b.route.contains("/play/computer") {
+        let on_start_screen = s.nodes.iter().any(|n| {
+            n.role == "btn" && n.is_enabled && n.name.eq_ignore_ascii_case("Play")
+        });
+        return !on_start_screen;
+    }
+    false
 }
 
 /// Preserve a previously verified prefix only when visible rows still overlap it.
@@ -356,7 +374,17 @@ impl Game {
             "Private window"
         );
         let binding = binding(&page)?;
-        ensure!(active(&page), "Computer game not active");
+        if !active(&page) {
+        let btns: Vec<&str> = page
+            .nodes
+            .iter()
+            .filter(|n| n.role == "btn" && !n.name.is_empty())
+            .map(|n| n.name.as_str())
+            .take(20)
+            .collect();
+        tracing::info!(route = %binding.route, buttons = ?btns, "active() rejected computer game");
+        anyhow::bail!("Computer game not active");
+    }
         let rect = chess_board_rect(&page).context("Board not found")?;
         let color = verified_side(&page, rect)?;
         let complete = position(&page, &[]).or_else(|| {

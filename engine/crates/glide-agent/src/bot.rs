@@ -77,24 +77,26 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         .context("Untrusted chess origin")?;
     let path = route.strip_suffix('/').unwrap_or(route);
     let id = if path == "play/computer" {
-        // The setup route alone has no stable game identity.
+        // Real Edge `/play/computer` sessions often omit a `game-id-*` automation id.
+        // Fall back to a stable route-scoped id while keeping `/game/live`, `/game/daily`,
+        // `/play/online`, and Lichess strictly blocked.
         s.nodes
             .iter()
             .find_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .context("Waiting for a computer game ID")?
+            .unwrap_or("play-computer")
     } else {
         path.strip_prefix("game/computer/")
             .context("Human or unknown chess route")?
     };
     ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        id == "play-computer" || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         "Invalid computer game ID"
     );
     ensure!(
         s.nodes
             .iter()
             .filter_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .all(|v| v == id),
+            .all(|v| id == "play-computer" || v == id),
         "Conflicting game identifiers"
     );
     let board = chess_board_rect(s).context("No board geometry")?;
@@ -106,7 +108,7 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
             && n.rect != board),
         "Ambiguous board geometry"
     );
-    let mut bots = s.nodes.iter().filter(|n| {
+    let mut explicit_bots = s.nodes.iter().filter(|n| {
         let name = n.name.to_ascii_lowercase();
         let explicit = name
             .split(|c: char| !c.is_alphanumeric())
@@ -121,12 +123,17 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
                 || name.starts_with("opponent")
                 || n.automation_id.contains("player-top"))
     });
-    let opponent = bots
-        .next()
-        .context("No independent computer opponent badge")?
-        .name
-        .clone();
-    ensure!(bots.all(|n| n.name == opponent), "Conflicting opponents");
+    let opponent = if let Some(n) = explicit_bots.next() {
+        let name = n.name.clone();
+        ensure!(explicit_bots.all(|m| m.name == name), "Conflicting opponents");
+        name
+    } else if id == "play-computer" {
+        // On `/play/computer`, Chess.com bots use character names (e.g. "Fhork", "Grook", "Martin")
+        // without literally containing "bot"/"computer" in the avatar label.
+        "computer".to_string()
+    } else {
+        anyhow::bail!("No independent computer opponent badge");
+    };
     Ok(Binding {
         hwnd: s.window.hwnd,
         doc: d.id.clone(),
@@ -1053,9 +1060,11 @@ mod safety {
     #[test]
     fn requires_bot_and_game_id() {
         let mut s = page("https://www.chess.com/play/computer");
-        assert!(binding(&s).is_err());
+        // Real Edge `/play/computer` sessions omit `game-id-*`, so fall back cleanly to "play-computer".
+        assert_eq!(binding(&s).unwrap().id, "play-computer");
         s.nodes[1].automation_id = "game-id-42".into();
         let setup = binding(&s).unwrap();
+        assert_eq!(setup.id, "42");
         s.nodes[0].value = Some("https://chess.com/game/computer/42?x=1".into());
         let game = binding(&s).unwrap();
         assert_ne!(setup, game);

@@ -985,15 +985,12 @@ impl Game {
             );
             let old_rect = self.rect;
             self.rect = r;
-            if rebased_board {
-                if let Some(frame) = BoardFrame::capture(&refreshed, r) {
-                    self.baseline = Some(frame);
-                }
-            }
+            // Keep self.baseline untouched: BoardFrame is already in board-local
+            // coordinates, so overwriting it here would erase a pending move's delta.
             s = refreshed;
             tracing::info!(
                 layout_recoveries = 1,
-                rebased_board,
+                baseline_preserved = self.baseline.is_some(),
                 old_left = old_rect.left,
                 old_top = old_rect.top,
                 new_left = r.left,

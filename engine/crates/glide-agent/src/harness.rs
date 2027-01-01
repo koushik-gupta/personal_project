@@ -788,6 +788,7 @@ impl AgentHarness {
         let mut tried_jev = false;
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut local_board_started = false;
+        let mut local_2048_failed = false;
         let mut game_mode=None;
         let mut progress = Progress::default();
         #[cfg(target_os = "linux")]
@@ -1147,6 +1148,7 @@ impl AgentHarness {
             }
             if pinned_hwnd.is_none()
                 && !local_game
+                && !local_2048_failed
                 && let Some(snap) = last_snap.as_ref()
                 && !snap.is_excluded_window
                 && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)
@@ -1163,17 +1165,17 @@ impl AgentHarness {
                         }
                         continue 'planning;
                     }
-                    result = crate::game2048::run(&self.executor, &self.hub, &cfg, snap.window.hwnd) => result,
+                    result = crate::game2048::run(&self.executor, &self.hub, &providers, &cfg, snap.window.hwnd) => result,
                 };
                 match result {
-                    Ok(summary) => {
+                    Ok((summary, cloud_calls)) => {
+                        model_calls_count += cloud_calls as usize;
                         final_success = true;
                         final_summary = summary;
                         break;
                     }
                     Err(e) => {
-                        // Soft fallthrough: if the 2048 site is canvas-only or unreadable,
-                        // hand off cleanly to the universal LLM planner.
+                        local_2048_failed = true;
                         tracing::info!(game_mode="changing_grid", local_eligible=false, reason=%e, "2048 local solver unavailable; falling through to planner");
                     }
                 }

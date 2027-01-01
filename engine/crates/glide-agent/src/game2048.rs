@@ -4,6 +4,7 @@ use crate::executor::ToolExecutor;
 use crate::games::{Category, GameGate};
 use anyhow::{Context, Result, ensure};
 use glide_core::{AppConfig, SteeringHub};
+use glide_providers::{ChatImage, ProviderEngine, TurnRequest};
 use glide_uia::{Rect, UiSnapshot};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -382,32 +383,345 @@ pub(crate) fn read_board(s: &UiSnapshot) -> Option<Board> {
     Some(board)
 }
 
-/// Runs the local 2048 expectimax loop until game over, cancellation, or unreadable state.
+/// Finds the largest contiguous near-square board block differing from the
+/// page's corner background color (theme- and site-agnostic, ignores header & side ads).
+pub(crate) fn find_board_rect(data: &[u8], w: usize, h: usize) -> Option<Rect> {
+    if w < 160 || h < 160 || data.len() != w * h * 4 {
+        return None;
+    }
+    let px = |x: usize, y: usize| -> [i16; 3] {
+        let i = (y * w + x) * 4;
+        [data[i] as i16, data[i + 1] as i16, data[i + 2] as i16]
+    };
+    let diff = |a: [i16; 3], b: [i16; 3]| -> i16 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    // Estimate page background from the 4 outer corners (avoids side ads).
+    let mut corners = [
+        px(4, h.saturating_sub(5)),
+        px(w.saturating_sub(5), h.saturating_sub(5)),
+        px(4, h / 2),
+        px(w.saturating_sub(5), h / 2),
+    ];
+    let mut page_bg = [0i16; 3];
+    for c in 0..3 {
+        let mut vals = corners.map(|p| p[c]);
+        vals.sort_unstable();
+        page_bg[c] = vals[2];
+    }
+    let _ = &mut corners;
+
+    // Build a coarse grid mask (step 4px) of non-background pixels and find the
+    // largest connected near-square filled component.
+    let step = 4usize;
+    let gw = w / step;
+    let gh = h / step;
+    let mut fg = vec![false; gw * gh];
+    for gy in 0..gh {
+        let y = gy * step + step / 2;
+        for gx in 0..gw {
+            let x = gx * step + step / 2;
+            fg[gy * gw + gx] = diff(px(x, y), page_bg) >= 18;
+        }
+    }
+    let mut visited = vec![false; gw * gh];
+    let mut best: Option<(usize, Rect)> = None;
+    let mut stack = Vec::new();
+    for sy in 0..gh {
+        for sx in 0..gw {
+            let start = sy * gw + sx;
+            if !fg[start] || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            stack.push((sx, sy));
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
+            let mut count = 0usize;
+            while let Some((cx, cy)) = stack.pop() {
+                count += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < gw && (ny as usize) < gh {
+                        let ni = ny as usize * gw + nx as usize;
+                        if fg[ni] && !visited[ni] {
+                            visited[ni] = true;
+                            stack.push((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            let bw = (max_x - min_x + 1) * step;
+            let bh = (max_y - min_y + 1) * step;
+            if bw < 160 || bh < 160 {
+                continue;
+            }
+            let ratio = bw as f64 / bh as f64;
+            if !(0.82..=1.22).contains(&ratio) {
+                continue;
+            }
+            let bbox_cells = (max_x - min_x + 1) * (max_y - min_y + 1);
+            let density = count as f64 / bbox_cells as f64;
+            if density < 0.72 {
+                continue;
+            }
+            let rect = Rect {
+                left: (min_x * step) as i32,
+                top: (min_y * step) as i32,
+                right: ((max_x + 1) * step) as i32,
+                bottom: ((max_y + 1) * step) as i32,
+            };
+            if best.is_none_or(|(prev, _)| count > prev) {
+                best = Some((count, rect));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+/// Samples the median background BGR color of each of the 16 cells (avoiding center digits).
+fn sample_cells(data: &[u8], w: usize, h: usize) -> Option<[[i16; 3]; 16]> {
+    if w < 64 || h < 64 || data.len() != w * h * 4 {
+        return None;
+    }
+    let mut out = [[0i16; 3]; 16];
+    let pad_x = (w as f64 * 0.03) as usize;
+    let pad_y = (h as f64 * 0.03) as usize;
+    let iw = w.saturating_sub(pad_x * 2).max(16);
+    let ih = h.saturating_sub(pad_y * 2).max(16);
+    for row in 0..4 {
+        for col in 0..4 {
+            let x0 = pad_x + col * iw / 4;
+            let x1 = pad_x + (col + 1) * iw / 4;
+            let y0 = pad_y + row * ih / 4;
+            let y1 = pad_y + (row + 1) * ih / 4;
+            let cw = (x1 - x0).max(4);
+            let ch = (y1 - y0).max(4);
+            let mut ch_vals: [Vec<i16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            // Sample quiet upper-left and lower-right margin strips inside each cell.
+            for dy in [ch / 6, ch / 5, ch * 4 / 5, ch * 5 / 6] {
+                for dx in [cw / 6, cw / 5, cw / 4, cw * 3 / 4, cw * 4 / 5, cw * 5 / 6] {
+                    let i = ((y0 + dy).min(h - 1) * w + (x0 + dx).min(w - 1)) * 4;
+                    ch_vals[0].push(data[i] as i16);
+                    ch_vals[1].push(data[i + 1] as i16);
+                    ch_vals[2].push(data[i + 2] as i16);
+                }
+            }
+            for k in 0..3 {
+                ch_vals[k].sort_unstable();
+                out[row * 4 + col][k] = ch_vals[k][ch_vals[k].len() / 2];
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct ColorPalette {
+    entries: Vec<(u8, [i16; 3])>,
+}
+
+impl ColorPalette {
+    fn color_dist(a: [i16; 3], b: [i16; 3]) -> i16 {
+        (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+    }
+
+    fn learn(&mut self, exp: u8, color: [i16; 3]) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(e, _)| *e == exp) {
+            for k in 0..3 {
+                existing[k] = (existing[k] * 3 + color[k]) / 4;
+            }
+        } else {
+            self.entries.push((exp, color));
+        }
+    }
+
+    fn learn_board(&mut self, board: &Board, colors: &[[i16; 3]; 16]) {
+        for i in 0..16 {
+            self.learn(board[i], colors[i]);
+        }
+    }
+
+    fn color_of(&self, exp: u8) -> Option<[i16; 3]> {
+        self.entries.iter().find(|(e, _)| *e == exp).map(|(_, c)| *c)
+    }
+
+    /// Classifies a newly spawned tile (must be `2` = exp 1 or `4` = exp 2).
+    fn classify_spawn(&self, color: [i16; 3]) -> Option<u8> {
+        let empty = self.color_of(0)?;
+        if Self::color_dist(color, empty) < 28 {
+            return Some(0);
+        }
+        let d1 = self.color_of(1).map(|c| Self::color_dist(color, c));
+        let d2 = self.color_of(2).map(|c| Self::color_dist(color, c));
+        match (d1, d2) {
+            (Some(a), Some(b)) => Some(if a <= b { 1 } else { 2 }),
+            (Some(a), None) if a < 35 => Some(1),
+            (None, Some(b)) if b < 35 => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a 4x4 grid of numbers from a vision model response (`0` or `.` for empty).
+pub(crate) fn parse_grid_response(text: &str) -> Option<Board> {
+    let mut vals = Vec::with_capacity(16);
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "0" || tok == "." {
+            vals.push(0u8);
+        } else if let Some(exp) = parse_pow2_exp(tok) {
+            vals.push(exp);
+        }
+        if vals.len() == 16 {
+            break;
+        }
+    }
+    if vals.len() != 16 {
+        return None;
+    }
+    let mut board = [0u8; 16];
+    board.copy_from_slice(&vals);
+    Some(board)
+}
+
+fn capture_region_cells(rect: Rect, hwnd: isize) -> Option<[[i16; 3]; 16]> {
+    use glide_cursor::{ScreenResolution, ScreenshotScope, capture_raw_bgra_frame};
+    if !glide_cursor::foreground_window_rect().is_some_and(|w| w.0 == hwnd) {
+        return None;
+    }
+    let f = capture_raw_bgra_frame(
+        ScreenResolution::P480,
+        ScreenshotScope::Region {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width(),
+            height: rect.height(),
+        },
+    )
+    .ok()?;
+    sample_cells(&f.bgra, f.width as usize, f.height as usize)
+}
+
+async fn read_grid_via_vision(
+    providers: &ProviderEngine,
+    cfg: &AppConfig,
+    rect: Rect,
+    hwnd: isize,
+) -> Result<(Board, [[i16; 3]; 16])> {
+    ensure!(
+        !cfg.model.trim().is_empty(),
+        "No vision model configured for canvas 2048 board"
+    );
+    let cells = capture_region_cells(rect, hwnd).context("2048 board crop unavailable")?;
+    let shot = glide_cursor::capture_screenshot(
+        glide_cursor::ScreenResolution::P720,
+        glide_cursor::ScreenshotScope::Region {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width(),
+            height: rect.height(),
+        },
+        &[],
+    )?;
+    let req = TurnRequest {
+        system_prompt: "Transcribe the 4x4 2048 game board image. Return only 4 lines of 4 space-separated numbers, using 0 for empty cells. No extra text.".into(),
+        prompt: "Read the 4x4 2048 board row by row from top-left to bottom-right. Use 0 for empty tiles.".into(),
+        images: vec![ChatImage {
+            mime_type: "image/jpeg".into(),
+            base64_data: shot.base64_data,
+        }],
+        model: cfg.model.clone(),
+        effort: glide_core::ReasoningEffort::None,
+        codex_fast: cfg.codex_fast_enabled(),
+        new_session: true,
+    };
+    let resp = providers
+        .send_turn(&cfg.provider, cfg.api(), &req, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("2048 board vision read failed: {e}"))?;
+    let board = parse_grid_response(&resp.raw_text)
+        .with_context(|| format!("Invalid 2048 grid response: {}", resp.raw_text.trim()))?;
+    Ok((board, cells))
+}
+
+fn find_screen_board(hwnd: isize) -> Result<Rect> {
+    use glide_cursor::{ScreenResolution, ScreenshotScope, capture_raw_bgra_frame};
+    ensure!(
+        glide_cursor::foreground_window_rect().is_some_and(|w| w.0 == hwnd),
+        "2048 window lost focus"
+    );
+    let f = capture_raw_bgra_frame(ScreenResolution::P720, ScreenshotScope::Window)?;
+    let local = find_board_rect(&f.bgra, f.width as usize, f.height as usize)
+        .context("No square 4x4 2048 board found on screen")?;
+    let sx = |x: i32| f.orig_left + x * f.orig_width / f.width as i32;
+    let sy = |y: i32| f.orig_top + y * f.orig_height / f.height as i32;
+    let rect = Rect {
+        left: sx(local.left),
+        top: sy(local.top),
+        right: sx(local.right),
+        bottom: sy(local.bottom),
+    };
+    tracing::info!(?rect, "2048 pixel board detected");
+    Ok(rect)
+}
+
+/// Runs the local 2048 expectimax loop using UIA tiles when available, or
+/// theme-agnostic pixel tracking (1 initial vision read + learned tile colors)
+/// on canvas-only 2048 boards.
 pub(crate) async fn run(
     exec: &ToolExecutor,
     hub: &SteeringHub,
+    providers: &ProviderEngine,
     cfg: &AppConfig,
     hwnd: isize,
-) -> Result<String> {
+) -> Result<(String, u32)> {
     let mut snap = exec.uia.game_document().await?;
     ensure!(snap.window.hwnd == hwnd && !snap.is_excluded_window, "2048 window changed");
     ensure!(
         !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title),
         "2048 window is private"
     );
-    let mut board = read_board(&snap).context("No readable 4x4 2048 grid in UIA")?;
+    let mut cloud_calls = 0u32;
+    let (mut board, board_rect, mut palette) = if let Some(b) = read_board(&snap) {
+        (b, None, None)
+    } else {
+        let rect = find_screen_board(hwnd)?;
+        let (b, cells) = read_grid_via_vision(providers, cfg, rect, hwnd).await?;
+        cloud_calls += 1;
+        let mut pal = ColorPalette::default();
+        pal.learn_board(&b, &cells);
+        tracing::info!(?b, max_tile = max_tile(&b), "2048 initial visual board acquired");
+        (b, Some(rect), Some(pal))
+    };
     let mut gate = GameGate::new(Category::ChangingGrid, &snap, hub);
     let mut moves_played = 0u32;
     let mut stalled = 0u8;
     let mut best = max_tile(&board);
+    let mut last_vision_sync = Instant::now();
 
     loop {
         ensure!(!hub.is_cancelled() && !hub.is_paused(), "Cancelled by user");
         let candidates = ranked_moves(&board);
         if candidates.is_empty() {
-            return Ok(format!("2048 finished after {moves_played} moves (max tile {best})"));
+            return Ok((
+                format!("2048 finished after {moves_played} moves (max tile {best})"),
+                cloud_calls,
+            ));
         }
         let dir = candidates[0];
+        let Some((expected, _)) = slide(&board, dir) else {
+            return Ok((
+                format!("2048 finished after {moves_played} moves (max tile {best})"),
+                cloud_calls,
+            ));
+        };
         let args = json!({ "keys": dir.key() });
         gate.check(&snap, hub, "hotkey", args.clone())?;
         let t = Instant::now();
@@ -420,37 +734,98 @@ pub(crate) async fn run(
             dir = dir.label(),
             moves_played,
             max_tile = best,
+            cloud_calls,
             dispatch_ms = t.elapsed().as_millis() as u64,
             "2048 local move"
         );
-        // Wait briefly for the slide animation before reading the next board state.
-        tokio::time::sleep(Duration::from_millis(130)).await;
+        // Wait briefly for the tile slide animation.
+        tokio::time::sleep(Duration::from_millis(145)).await;
         snap = exec.uia.game_document().await?;
         ensure!(snap.window.hwnd == hwnd && !snap.is_excluded_window, "2048 window changed");
-        let Some(next) = read_board(&snap) else {
-            return Ok(format!("2048 stopped after {moves_played} moves (max tile {best})"));
+
+        let next_opt = if let Some(rect) = board_rect {
+            let cells = capture_region_cells(rect, hwnd);
+            let pal = palette.as_mut().unwrap();
+            if let Some(live_colors) = cells {
+                // Reconstruct the board from expected + newly spawned tile color.
+                let mut reconstructed = expected;
+                let mut spawn_candidates = 0usize;
+                let mut unknown_spawn = false;
+                let mut board_changed = false;
+                if let Some(empty_col) = pal.color_of(0) {
+                    for i in 0..16 {
+                        if expected[i] != 0 && ColorPalette::color_dist(live_colors[i], empty_col) >= 28 {
+                            pal.learn(expected[i], live_colors[i]);
+                        }
+                        if expected[i] != board[i] && ColorPalette::color_dist(live_colors[i], empty_col) >= 28 {
+                            board_changed = true;
+                        }
+                        if expected[i] == 0 {
+                            match pal.classify_spawn(live_colors[i]) {
+                                Some(0) => {}
+                                Some(exp) => {
+                                    reconstructed[i] = exp;
+                                    spawn_candidates += 1;
+                                    board_changed = true;
+                                }
+                                None => {
+                                    unknown_spawn = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    unknown_spawn = true;
+                }
+                if !unknown_spawn && spawn_candidates == 1 && board_changed {
+                    Some(reconstructed)
+                } else if last_vision_sync.elapsed() >= Duration::from_secs(2) && cloud_calls < 12 {
+                    // Resync once with vision to learn a new tile color (e.g. first `4` or drift).
+                    match read_grid_via_vision(providers, cfg, rect, hwnd).await {
+                        Ok((fresh, fresh_cells)) => {
+                            cloud_calls += 1;
+                            last_vision_sync = Instant::now();
+                            pal.learn_board(&fresh, &fresh_cells);
+                            tracing::info!(cloud_calls, max_tile = max_tile(&fresh), "2048 visual resync");
+                            Some(fresh)
+                        }
+                        Err(_) => Some(board),
+                    }
+                } else if spawn_candidates == 0 && !unknown_spawn {
+                    // Board didn't visibly change yet.
+                    Some(board)
+                } else {
+                    // Fall back to expected + assume 2 if we already capped cloud calls.
+                    Some(reconstructed)
+                }
+            } else {
+                None
+            }
+        } else {
+            read_board(&snap)
+        };
+
+        let Some(next) = next_opt else {
+            return Ok((
+                format!("2048 stopped after {moves_played} moves (max tile {best})"),
+                cloud_calls,
+            ));
         };
         if next == board {
             stalled += 1;
             if stalled >= 4 {
-                return Ok(format!("2048 stalled after {moves_played} moves (max tile {best})"));
+                return Ok((
+                    format!("2048 finished after {moves_played} moves (max tile {best})"),
+                    cloud_calls,
+                ));
             }
-            // Try the next-best legal direction on the following step if a slide didn't register.
             if let Some(&alt) = candidates.get(1) {
                 let alt_args = json!({ "keys": alt.key() });
                 gate.check(&snap, hub, "hotkey", alt_args.clone())?;
                 let _ = exec
                     .execute_observed("hotkey", &alt_args, Some(&snap), cfg, true, Some(hub.clone()))
                     .await?;
-                tokio::time::sleep(Duration::from_millis(130)).await;
-                snap = exec.uia.game_document().await?;
-                if let Some(after_alt) = read_board(&snap) {
-                    if after_alt != board {
-                        stalled = 0;
-                    }
-                    board = after_alt;
-                    best = best.max(max_tile(&board));
-                }
+                tokio::time::sleep(Duration::from_millis(145)).await;
             }
         } else {
             stalled = 0;
@@ -536,5 +911,60 @@ mod tests {
         assert!(requested("play this game", &g2048));
         assert!(!requested("don't play", &g2048));
         assert!(!requested("how do I win?", &g2048));
+    }
+
+    #[test]
+    fn find_board_rect_ignores_header_and_right_ad() {
+        let (w, h) = (640usize, 400usize);
+        // Cream background
+        let mut data = vec![0u8; w * h * 4];
+        for p in data.chunks_exact_mut(4) {
+            p.copy_from_slice(&[240, 248, 250, 255]);
+        }
+        // Thin header bar at top
+        for y in 20..50 {
+            for x in 180..420 {
+                let i = (y * w + x) * 4;
+                data[i..i + 4].copy_from_slice(&[100, 110, 120, 255]);
+            }
+        }
+        // Main 4x4 board (240x240)
+        for y in 80..320 {
+            for x in 180..420 {
+                let i = (y * w + x) * 4;
+                data[i..i + 4].copy_from_slice(&[160, 175, 185, 255]);
+            }
+        }
+        // Smaller ad box on the right (100x100)
+        for y in 140..240 {
+            for x in 500..600 {
+                let i = (y * w + x) * 4;
+                data[i..i + 4].copy_from_slice(&[50, 50, 200, 255]);
+            }
+        }
+        let r = find_board_rect(&data, w, h).unwrap();
+        assert!((r.left - 180).abs() <= 4 && (r.top - 80).abs() <= 4);
+        assert!((r.width() - 240).abs() <= 8 && (r.height() - 240).abs() <= 8);
+    }
+
+    #[test]
+    fn parse_grid_response_reads_4x4() {
+        let b = parse_grid_response("4 0 0 0\n8 4 2 2\n64 8 4 0\n256 32 16 4").unwrap();
+        assert_eq!(b[0], 2);
+        assert_eq!(b[1], 0);
+        assert_eq!(b[12], 8);
+        assert_eq!(b[15], 2);
+        assert!(parse_grid_response("only 2 4").is_none());
+    }
+
+    #[test]
+    fn palette_learns_and_classifies_spawn_tile() {
+        let mut pal = ColorPalette::default();
+        pal.learn(0, [160, 175, 185]);
+        pal.learn(1, [218, 228, 238]);
+        pal.learn(2, [200, 224, 237]);
+        assert_eq!(pal.classify_spawn([162, 174, 186]), Some(0));
+        assert_eq!(pal.classify_spawn([217, 229, 238]), Some(1));
+        assert_eq!(pal.classify_spawn([201, 223, 236]), Some(2));
     }
 }

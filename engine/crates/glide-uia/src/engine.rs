@@ -37,7 +37,7 @@ enum UiaCommand {
     #[cfg(windows)]
     GameRow(oneshot::Sender<Result<bool>>),
     #[cfg(windows)]
-    GameDocument(oneshot::Sender<Result<UiSnapshot>>),
+    GameDocument(bool,oneshot::Sender<Result<UiSnapshot>>),
     ReadTextRows {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
@@ -161,7 +161,7 @@ impl UiaEngine {
                         #[cfg(windows)]
                         UiaCommand::GameRow(reply) => { let _ = reply.send(backend.game_row_changed()); }
                         #[cfg(windows)]
-                        UiaCommand::GameDocument(reply) => { let _ = reply.send(backend.game_document()); }
+                        UiaCommand::GameDocument(reset,reply) => { let _ = reply.send(backend.game_document(reset)); }
                         UiaCommand::ReadTextRows { element_id, reply } => {
                             let _ = reply.send(backend.read_text_rows(&element_id));
                         }
@@ -304,11 +304,17 @@ impl UiaEngine {
 
     /// Only the active document, excluding embedded frames.
     pub async fn game_document(&self) -> Result<UiSnapshot> {
+        self.observe_game(false).await
+    }
+    pub async fn reacquire_game(&self) -> Result<UiSnapshot> {
+        self.observe_game(true).await
+    }
+    async fn observe_game(&self, _reset:bool) -> Result<UiSnapshot> {
         #[cfg(windows)]
         {
             let (reply, rx) = oneshot::channel();
             self.tx
-                .send(UiaCommand::GameDocument(reply))
+                .send(UiaCommand::GameDocument(_reset,reply))
                 .map_err(|_| anyhow!("UIA disconnected"))?;
             Self::await_reply(rx, "game_document", Duration::from_millis(1800)).await
         }

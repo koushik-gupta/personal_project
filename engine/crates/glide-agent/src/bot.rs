@@ -1,4 +1,4 @@
-//! Read the computer board from BUA Dive's accessibility snapshot.
+//! Local chess using a scoped browser document and legal move replay.
 use crate::harness::{
     chess_board_rect, is_chess_game_over, is_chess_move_number, is_chess_san_move,
 };
@@ -25,7 +25,7 @@ pub(crate) fn requested(goal: &str) -> bool {
         return false;
     }
     (has("checkmate")
-        || (has("play") && has("chess"))
+        || ((has("play") || has("continue") || has("start")) && has("chess"))
         || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer"))))
         && ![
             "not", "don", "dont", "stop", "avoid", "explain", "show", "how", "if", "suggest",
@@ -46,7 +46,6 @@ struct Binding {
     doc: String,
     route: String,
     id: String,
-    opponent: String,
 }
 
 fn binding(s: &UiSnapshot) -> Result<Binding> {
@@ -71,51 +70,11 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
         .split(['?', '#'])
         .next()
         .unwrap();
-    let route = url
-        .strip_prefix("https://www.chess.com/")
-        .or_else(|| url.strip_prefix("https://chess.com/"))
-        .context("Untrusted chess origin")?;
-    let path = route.strip_suffix('/').unwrap_or(route);
-    let bot_slug = if path == "play/computer" {
-        Some("play-computer")
-    } else if let Some(slug) = path.strip_prefix("play/computer/") {
-        if !slug.is_empty()
-            && !slug.contains('/')
-            && slug
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            Some(slug)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let is_play_computer = bot_slug.is_some();
-    let id = if let Some(fallback_id) = bot_slug {
-        // Real Edge `/play/computer` and `/play/computer/<bot-slug>` sessions often omit
-        // a `game-id-*` automation id. Fall back to a stable route-scoped id while keeping
-        // `/game/live`, `/game/daily`, `/play/online`, and Lichess strictly blocked.
-        s.nodes
-            .iter()
-            .find_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .unwrap_or(fallback_id)
-    } else {
-        path.strip_prefix("game/computer/")
-            .context("Human or unknown chess route")?
-    };
-    ensure!(
-        is_play_computer || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
-        "Invalid computer game ID"
-    );
-    ensure!(
-        s.nodes
-            .iter()
-            .filter_map(|n| n.automation_id.strip_prefix("game-id-"))
-            .all(|v| is_play_computer || v == id),
-        "Conflicting game identifiers"
-    );
+    // Bind to the live document, not an opponent badge or a particular game URL.
+    // The game ID is optional on Edge. If present it must stay consistent.
+    let mut ids = s.nodes.iter().filter_map(|n| n.automation_id.strip_prefix("game-id-"));
+    let id = ids.next().unwrap_or_default();
+    ensure!(ids.all(|other| other == id), "Conflicting game identifiers");
     let board = chess_board_rect(s).context("No board geometry")?;
     ensure!(
         !s.nodes.iter().any(|n| n.role == "img"
@@ -125,144 +84,123 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
             && n.rect != board),
         "Ambiguous board geometry"
     );
-    let mut explicit_bots = s.nodes.iter().filter(|n| {
-        let name = n.name.to_ascii_lowercase();
-        let explicit = name
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| matches!(w, "bot" | "computer"));
-        matches!(n.role.as_str(), "img" | "text")
-            && explicit
-            && n.rect.bottom <= board.top + 4
-            && n.rect.bottom >= board.top - 100
-            && n.rect.left >= board.left - 8
-            && n.rect.left < board.right
-            && (name.starts_with("avatar")
-                || name.starts_with("opponent")
-                || n.automation_id.contains("player-top"))
-    });
-    let opponent = if let Some(n) = explicit_bots.next() {
-        let name = n.name.clone();
-        ensure!(explicit_bots.all(|m| m.name == name), "Conflicting opponents");
-        name
-    } else if is_play_computer {
-        // On `/play/computer` and `/play/computer/<bot-slug>`, Chess.com bots use character names
-        // (e.g. "Fhork", "Grook", "Martin", "Dark-Square-Knight-BOT") without always literally
-        // containing "bot"/"computer" in the avatar label.
-        bot_slug.unwrap_or("computer").to_string()
-    } else {
-        anyhow::bail!("No independent computer opponent badge");
-    };
     Ok(Binding {
         hwnd: s.window.hwnd,
         doc: d.id.clone(),
         route: url.into(),
         id: id.into(),
-        opponent,
     })
 }
-#[allow(dead_code)]
-fn computer(s: &UiSnapshot) -> bool {
-    binding(s).is_ok()
-}
-fn coord_matches(s: &UiSnapshot, r: Rect, color: Color) -> bool {
-    let (file, rank) = if color == Color::White {
-        ("a", "1")
-    } else {
-        ("h", "8")
-    };
-    let pad = 32;
-    let padded = Rect {
-        left: r.left - pad,
-        top: r.top - pad,
-        right: r.right + pad,
-        bottom: r.bottom + pad,
-    };
-    s.nodes.iter().any(|n| {
-        if n.role != "text" || !padded.contains_point(n.rect.center().0, n.rect.center().1) {
-            return false;
+// Screen orientation is independent of whose turn it is. Test both projections
+// against the legal replay. A flipped board must not silently swap players.
+// Only infer the opening when all 64 cells match the starting occupancy
+// and both pawn ranks give a clear, opposing color signal. Never assume
+// that an empty accessibility history means a new game.
+fn opening_side(page: &UiSnapshot, r: Rect) -> Option<Color> {
+    use glide_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
+    if page.nodes.iter().any(|n| matches!(n.role.as_str(),"text"|"history")
+        && (is_chess_move_number(&n.name) || is_chess_san_move(&n.name)))
+        || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
+        return None;
+    }
+    let f = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Region {
+        left:r.left, top:r.top, width:r.width(), height:r.height(),
+    }).ok()?;
+    if (f.orig_left,f.orig_top,f.orig_width,f.orig_height)!=(r.left,r.top,r.width(),r.height()) {
+        return None;
+    }
+    tracing::info!(bytes_captured=f.bgra.len(),"local opening check");
+    let mut pawns = [0i32;2];
+    for row in 0..8usize {
+        for col in 0..8usize {
+            let mut dark = 0;
+            let mut light = 0;
+            let mut lo = 255;
+            let mut hi = 0;
+            for y in 4..16 {
+                for x in 4..16 {
+                    let px = (col*20+x)*f.width as usize/160;
+                    let py = (row*20+y)*f.height as usize/160;
+                    let i = (py*f.width as usize+px)*4;
+                    let v = (f.bgra[i] as i32 + f.bgra[i+1] as i32 + f.bgra[i+2] as i32)/3;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                    dark += (v<85) as i32;
+                    light += (v>225) as i32;
+                }
+            }
+            if (2..6).contains(&row) {
+                if hi-lo>32 {return None}
+            } else if hi-lo<55 {
+                return None;
+            }
+            if row==1 || row==6 {
+                pawns[(row==6) as usize] += light-dark;
+            }
         }
-        let name = n.name.trim().to_ascii_lowercase();
-        (name == file
-            && n.rect.left < r.left + r.width() / 8 + pad
-            && n.rect.bottom > r.bottom - r.height() / 8 - pad)
-            || (name == rank
-                && n.rect.bottom > r.bottom - r.height() / 8 - pad
-                && (n.rect.left < r.left + r.width() / 8 + pad
-                    || n.rect.right > r.right - r.width() / 8 - pad))
-    })
-}
-fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
-    let color = if let Some(link_color) = side(s) {
-        let opposite = !link_color;
-        if coord_matches(s, r, opposite) && !coord_matches(s, r, link_color) {
-            anyhow::bail!("Board coordinates do not confirm orientation");
-        }
-        link_color
-    } else {
-        // Edge `/game/computer/...` may omit the Explorer color link.
-        // Require unambiguous corner coordinates (never accept both or neither).
-        let white = coord_matches(s, r, Color::White);
-        let black = coord_matches(s, r, Color::Black);
-        match (white, black) {
-            (true, false) => Color::White,
-            (false, true) => Color::Black,
-            _ => anyhow::bail!("No unambiguous player orientation"),
-        }
-    };
-    ensure!(
-        s.nodes.iter().any(|n| n.role == "img"
-            && n.name.starts_with("Avatar")
-            && n.rect.top >= r.bottom - 4
-            && n.rect.top < r.bottom + 100
-            && n.rect.left >= r.left - 8
-            && n.rect.left < r.right),
-        "Missing local player below board"
-    );
-    Ok(color)
-}
-fn side(s: &UiSnapshot) -> Option<Color> {
-    // Dia exposes player orientation via the Explorer link even with the board drawn on canvas.
-    let url = s
-        .nodes
-        .iter()
-        .find(|n| n.role == "link" && n.name == "Explorer")?
-        .value
-        .as_deref()?;
-    let query = url.strip_prefix("https://www.chess.com/analysis/explorer?")?;
-    match query.split('&').find_map(|p| p.strip_prefix("color="))? {
-        "white" => Some(Color::White),
-        "black" => Some(Color::Black),
-        _ => None,
+    }
+    match pawns {
+        [a,b] if a < -90 && b > 90 => Some(Color::White),
+        [a,b] if b < -90 && a > 90 => Some(Color::Black),
+        _=>None
     }
 }
 
+fn verified_side(s:&UiSnapshot,r:Rect,b:&Board)->Result<Color>{
+ let mut possible=[true,true];
+ let mut player=None;
+ let mut candidates=Vec::new();
+ for n in &s.nodes{
+ let id=n.automation_id.as_str();
+ if n.role=="link" && n.name=="Explorer" {
+ if let Some(q)=n.value.as_deref().and_then(|u|u.strip_prefix("https://www.chess.com/analysis/explorer?")){
+ for c in q.split('&').filter_map(|v|v.strip_prefix("color=")){candidates.push(c)}
+ }
+ }
+ if matches!(id,"player-bottom-white"|"player-bottom-black"){candidates.push(id.trim_start_matches("player-bottom-"))}
+ let (x,y)=n.rect.center();
+ if !r.contains_point(x,y)||n.rect.width()>r.width()/6||n.rect.height()>r.height()/6{continue}
+ let (col,row)=(((x-r.left)*8/r.width()).clamp(0,7) as u8,((y-r.top)*8/r.height()).clamp(0,7) as u8);
+ let name=n.name.to_ascii_lowercase();
+ let mut words=name.split_whitespace();
+ let piece=match (words.next(),words.next()){
+ (Some(c @ ("white"|"black")),Some(kind @ ("pawn"|"rook"|"knight"|"bishop"|"queen"|"king")))=>Some((c,kind)),
+ _=>None
+ };
+ for (i,valid) in possible.iter_mut().enumerate(){
+ let (file,rank)=if i==0{(b'a'+col,b'8'-row)}else{(b'h'-col,b'1'+row)};
+ if n.role=="text"{
+ match name.as_bytes(){
+ [v @ b'a'..=b'h'] if row==7=>{*valid &= *v==file},
+ [v @ b'1'..=b'8'] if col==0||col==7=>{*valid &= *v==rank},
+ _=>{}
+ }
+ }
+ if let Some((c,k))=piece{
+ let sq=cozy_chess::Square::try_index(((rank-b'1')*8+file-b'a') as usize).unwrap();
+ *valid &= b.color_on(sq)==Some(if c=="white"{Color::White}else{Color::Black}) && b.piece_on(sq).is_some_and(|p|format!("{p:?}").eq_ignore_ascii_case(k));
+ }
+ }
+ }
+ for c in candidates{
+ let side=match c{"white"=>Color::White,"black"=>Color::Black,_=>anyhow::bail!("orientation.invalid_player")};
+ ensure!(player.replace(side).is_none_or(|old|old==side),"orientation.conflicting_player");
+ }
+ match possible {
+     [false,false] => anyhow::bail!("orientation.conflicting_board"),
+     [true,true] => player.or_else(|| if b==&Board::default(){opening_side(s,r)}else{None}).context("No board coordinates, piece projection or Explorer color"),
+     _ => {
+         let facing = if possible[0] {Color::White} else {Color::Black};
+         ensure!(player.is_none_or(|side|side==facing),"orientation.flipped_board");
+         Ok(facing)
+     }
+ }
+}
+
 fn active(s: &UiSnapshot) -> bool {
-    let Ok(b) = binding(s) else {
-        return false;
-    };
-    if is_chess_game_over(s)
-        || s.nodes
-            .iter()
-            .any(|n| n.role == "btn" && n.name.eq_ignore_ascii_case("Cancel"))
-    {
-        return false;
-    }
-    let has_resign = s.nodes.iter().any(|n| {
-        n.role == "btn" && n.is_enabled && n.name.to_ascii_lowercase().contains("resign")
-    });
-    if has_resign {
-        return true;
-    }
-    // On Chess.com `/play/computer` and `/play/computer/<bot-slug>` in Edge,
-    // the Resign button may be icon-only or labelled differently in UIA.
-    // Allow if the game is clearly not on the pre-game "Play" screen.
-    if b.route.contains("/play/computer") {
-        let on_start_screen = s.nodes.iter().any(|n| {
-            n.role == "btn" && n.is_enabled && n.name.eq_ignore_ascii_case("Play")
-        });
-        return !on_start_screen;
-    }
-    false
+    !is_chess_game_over(s) && !s.nodes.iter().any(|n| {
+        n.role == "btn" && n.is_enabled && n.name.eq_ignore_ascii_case("Cancel")
+    })
 }
 
 /// Preserve a previously verified prefix only when visible rows still overlap it.
@@ -273,8 +211,19 @@ fn parse_history<'a>(
     let mut entries = Vec::new();
     let mut expecting = None;
     let mut initial = false;
-    for name in names.map(str::trim) {
-        if name == "Starting Position" {
+    // Chromium may combine a full numbered move row into one accessible label.
+    let mut tokens = Vec::new();
+    for label in names.map(str::trim) {
+        let mut parts = label.split_whitespace();
+        if let Some(number) = parts.next().filter(|v| is_chess_move_number(v)) {
+            tokens.push(number);
+            tokens.extend(parts);
+        } else {
+            tokens.push(label);
+        }
+    }
+    for name in tokens {
+        if name.eq_ignore_ascii_case("Starting Position") {
             initial = true;
         }
         if is_chess_move_number(name) {
@@ -327,6 +276,7 @@ fn replay<'a>(
 
 pub(crate) struct Game {
     hwnd: isize,
+    recoveries:crate::games::Recovery,
     observations: std::sync::atomic::AtomicUsize,
     binding: Binding,
     gate: GameGate,
@@ -344,6 +294,23 @@ pub(crate) struct Game {
     rect: Rect,
 }
 
+fn full_history(page:&UiSnapshot)->Option<(Board,Vec<String>,Vec<u64>)>{
+    position(page, &[]).or_else(|| {
+            let full = replay(
+                page.nodes
+                    .iter()
+                    .filter(|n| matches!(n.role.as_str(), "history" | "text"))
+                    .map(|n| n.name.as_str()),
+                &[],
+            )?;
+            position(page, &full.1)
+        }).or_else(|| {
+            opening_side(page,chess_board_rect(page)?)?;
+            let board=Board::default();
+            let hash=board.hash();
+            Some((board,Vec::new(),vec![hash]))
+        })
+}
 fn position(s: &UiSnapshot, previous: &[String]) -> Option<(Board, Vec<String>, Vec<u64>)> {
     replay(
         s.nodes
@@ -373,7 +340,10 @@ impl Game {
         signal: Option<glide_uia::UiaChangeSignal>,
         cfg: &glide_core::AppConfig,
     ) -> Result<Self> {
-        let page = uia.game_document().await?;
+        let page = uia.reacquire_game().await?;
+        Self::from_document(s,page,hub,signal,cfg)
+    }
+    pub(crate) fn from_document(s:&UiSnapshot,page:UiSnapshot,hub:&SteeringHub,signal:Option<glide_uia::UiaChangeSignal>,cfg:&glide_core::AppConfig)->Result<Self>{
         ensure!(
             s.window.hwnd == page.window.hwnd && !s.is_excluded_window,
             "Window changed"
@@ -383,33 +353,16 @@ impl Game {
             "Private window"
         );
         let binding = binding(&page)?;
-        if !active(&page) {
-        let btns: Vec<&str> = page
-            .nodes
-            .iter()
-            .filter(|n| n.role == "btn" && !n.name.is_empty())
-            .map(|n| n.name.as_str())
-            .take(20)
-            .collect();
-        tracing::info!(route = %binding.route, buttons = ?btns, "active() rejected computer game");
-        anyhow::bail!("Computer game not active");
-    }
+        ensure!(active(&page), "Chess board inactive or game over");
         let rect = chess_board_rect(&page).context("Board not found")?;
-        let color = verified_side(&page, rect)?;
-        let complete = position(&page, &[]).or_else(|| {
-            let full = replay(
-                page.nodes
-                    .iter()
-                    .filter(|n| matches!(n.role.as_str(), "history" | "text"))
-                    .map(|n| n.name.as_str()),
-                &[],
-            )?;
-            position(&page, &full.1)
-        });
+
+        let complete=full_history(&page);
         let (board, moves, history) = complete.context("Incomplete or illegal move list")?;
+        let color=verified_side(&page,rect,&board)?;
         Ok(Self {
+            recoveries:Default::default(),
             observations: std::sync::atomic::AtomicUsize::new(1),
-            gate: GameGate::new(&page, hub),
+            gate: GameGate::new(Category::TurnBased,&page, hub),
             cfg: cfg.clone(),
             hwnd: binding.hwnd,
             binding,
@@ -467,23 +420,23 @@ impl Game {
                 .cfg
                 .is_app_excluded(&s.window.process_name, &s.window.title)
                 && binding(&s)? == self.binding,
-            "Computer game changed"
+            "Chess document changed"
         );
         if chess_board_rect(&s) != Some(self.rect) {
+            self.recoveries.take()?;
             let r = chess_board_rect(&s).context("Board disappeared")?;
             tokio::time::sleep(Duration::from_millis(90)).await;
             self.guard()?;
             self.observations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let refreshed = uia.game_document().await?;
+            let refreshed = uia.reacquire_game().await?;
             ensure!(
                 binding(&refreshed)? == self.binding
                     && !self
                         .cfg
                         .is_app_excluded(&refreshed.window.process_name, &refreshed.window.title)
                     && chess_board_rect(&refreshed) == Some(r)
-                    && verified_side(&refreshed, r)? == self.color
-                    && self.update(&refreshed).is_some(),
+                    && verified_side(&refreshed,r,&self.update(&refreshed).or_else(||position(&refreshed,&[])).context("Unverified layout history")?.0)?==self.color,
                 "Could not reacquire board"
             );
             self.rect = r;
@@ -505,7 +458,11 @@ impl Game {
                 .filter(|n| n.role == "text")
                 .map(|n| n.name.as_str()),
             &self.moves,
-        )?;
+        ).or_else(|| {
+            if self.moves.is_empty() && opening_side(s,self.rect)==Some(self.color) {
+                Some(Vec::new())
+            } else { None }
+        })?;
         let mut b = self.board.clone();
         let mut h = self.history.clone();
         for san in &moves[self.moves.len()..] {
@@ -522,6 +479,21 @@ impl Game {
         );
         Some((b, moves, h))
     }
+    async fn recover(&mut self,uia:&glide_uia::UiaEngine,s:&UiSnapshot)->Result<UiSnapshot>{
+        self.recoveries.take()?;
+        let (_,first,_)=full_history(s).context("recovery.missing_prefix")?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.guard()?;
+        let fresh=uia.reacquire_game().await?;
+        ensure!(binding(&fresh)?==self.binding && !self.cfg.is_app_excluded(&fresh.window.process_name,&fresh.window.title) && chess_board_rect(&fresh)==Some(self.rect),"recovery.binding_changed");
+        let (board,moves,history)=full_history(&fresh).context("recovery.incomplete_replay")?;
+        ensure!(moves==first && active(&fresh) && verified_side(&fresh,self.rect,&board)?==self.color,"recovery.unstable");
+        self.table=Arc::new(parking_lot::Mutex::new(Search::new()));
+        self.predicted=None;
+        (self.board,self.moves,self.history)=(board,moves,history);
+        tracing::info!(history_rebuilds=1,"Rebound verified game");
+        Ok(fresh)
+    }
     async fn tap(
         &mut self,
         uia: &glide_uia::UiaEngine,
@@ -531,12 +503,12 @@ impl Game {
     ) -> Result<()> {
         let old_rect = self.rect;
         let s = self.read(uia).await?;
+        let (x,y)=if old_rect!=self.rect{
+            if let Some(piece)=promotion {picker(&s,piece,self.rect).context("Lost promotion target")?}
+            else {remap(old_rect,self.rect,x,y)?}
+        }else{(x,y)};
         ensure!(
-            old_rect == self.rect,
-            "Layout shifted during input. Selection uncertain; no tap replayed."
-        );
-        ensure!(
-            active(&s) && verified_side(&s, self.rect)? == self.color,
+            active(&s) && verified_side(&s,self.rect,&self.board)? == self.color,
             "Board state changed"
         );
         ensure!(
@@ -568,6 +540,13 @@ impl Game {
         uia: &glide_uia::UiaEngine,
         cursor: Option<&glide_cursor::CursorAnimator>,
     ) -> Result<(UiSnapshot, Option<bool>)> {
+        if mv.is_some(){
+            let now=self.read(uia).await?;
+            if !self.update(&now).is_some_and(|(_,m,_)|m==self.moves){
+                let fresh=self.recover(uia,&now).await?;
+                return Ok((fresh,None));
+            }
+        }
         let mut expected = self.board.clone();
         let mut path = self.history.clone();
         ensure!(
@@ -615,6 +594,7 @@ impl Game {
         let mut changed_at = Instant::now();
         let mut prior = None;
         let mut observed_own = None;
+        let mut rescanned=false;
         loop {
             self.guard()?;
             ensure!(
@@ -623,7 +603,19 @@ impl Game {
             );
             let verify = Instant::now();
             let s = self.read(uia).await?;
-            if let Some((b, moves, h)) = self.update(&s) {
+            let progress=self.update(&s);
+            if !rescanned && started.elapsed()>Duration::from_millis(1100) && progress.as_ref().is_none_or(|(_,m,_)|m.len()<=required){
+                self.guard()?;
+                let full=uia.reacquire_game().await?;
+                ensure!(binding(&full)?==self.binding && !self.cfg.is_app_excluded(&full.window.process_name,&full.window.title),"recovery.binding_changed");
+                rescanned=true;
+                continue;
+            }
+            if progress.is_none() && (mv.is_none()||observed_own.is_some()) && full_history(&s).is_some(){
+                drop(ponder);
+                return Ok((self.recover(uia,&s).await?,None));
+            }
+            if let Some((b, moves, h)) = progress {
                 if moves.len() >= required {
                     ensure!(
                         h[required] == expected.hash(),
@@ -646,7 +638,7 @@ impl Game {
                     }
                     if moves.len() == required + 1 && b.side_to_move() == self.color {
                         ensure!(
-                            active(&s) && verified_side(&s, self.rect)? == self.color,
+                            active(&s) && verified_side(&s,self.rect,&b)? == self.color,
                             "Unverified opponent reply"
                         );
                         self.predicted = ponder.finish(&b, &h);
@@ -701,6 +693,7 @@ impl Game {
                 ) else {
                     break;
                 };
+                tracing::info!(bytes_captured=frame.luma.len()+frame.edges.len(),"board change probe");
                 let changed = prior
                     .replace(frame)
                     .is_none_or(|old| old.diff(prior.as_ref().unwrap()).is_visual_change());
@@ -711,6 +704,12 @@ impl Game {
             changed_at = Instant::now();
         }
     }
+}
+fn remap(old:Rect,new:Rect,x:i32,y:i32)->Result<(i32,i32)>{
+ ensure!(old.contains_point(x,y),"Stale board target");
+ let col=(x-old.left)*8/old.width();let row=(y-old.top)*8/old.height();
+ ensure!(col<8&&row<8,"Invalid board cell");
+ Ok((new.left+(2*col+1)*new.width()/16,new.top+(2*row+1)*new.height()/16))
 }
 fn promotion_name(uci: &str) -> Option<&'static str> {
     match uci.as_bytes().get(4)? {
@@ -851,223 +850,47 @@ mod tests {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum PageKind {
-    None,
-    Lobby,
-    VerifiedBot,
-    HumanOrUnknown,
-}
-
-/// True when the active foreground document URL is explicitly a Chess.com computer/bot page
-/// (`/play/computer`, `/play/computer/<bot-slug>`, or `/game/computer/<digits>`).
-/// Strictly false for `/game/live`, `/game/daily`, `/play/online`, and Lichess.
-pub(crate) fn is_computer_route(s: Option<&UiSnapshot>) -> bool {
-    let Some(s) = s else {
-        return false;
-    };
-    s.nodes.iter().any(|n| {
-        if n.role != "doc" {
-            return false;
-        }
-        let Some(url) = n.value.as_deref() else {
-            return false;
-        };
-        let clean = url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/');
-        let Some(path) = clean
-            .strip_prefix("https://www.chess.com/")
-            .or_else(|| clean.strip_prefix("https://chess.com/"))
-        else {
-            return false;
-        };
-        if path == "play/computer" {
-            return true;
-        }
-        if let Some(slug) = path.strip_prefix("play/computer/") {
-            return !slug.is_empty()
-                && !slug.contains('/')
-                && slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        }
-        if let Some(id) = path.strip_prefix("game/computer/") {
-            return !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-        }
-        false
-    })
-}
-
-/// True only when the active foreground document URL is a live human/online chess game
-/// (`/game/live`, `/game/daily`, `/play/online`, or any `lichess.org` page).
-pub(crate) fn is_live_human_chess_page(s: Option<&UiSnapshot>) -> bool {
-    let Some(s) = s else {
-        return false;
-    };
-    s.nodes.iter().any(|n| {
-        if n.role != "doc" {
-            return false;
-        }
-        let Some(url) = n.value.as_deref() else {
-            return false;
-        };
-        let u = url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        u.contains("lichess.org")
-            || u.contains("/game/live")
-            || u.contains("/game/daily")
-            || u.contains("/play/online")
-            || u.ends_with("/live")
-    })
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) enum Route {
     Board,
     Puzzle,
-    Deny,
-    Ignore,
+    Hint,
     Desktop,
 }
-
-/// Classify the active foreground document FIRST using trusted URL + board state.
-/// Never treat a background chess tab or `/play/online` as a safe lobby page.
-pub(crate) fn classify_page(s: Option<&UiSnapshot>) -> PageKind {
-    let Some(s) = s else {
-        return PageKind::None;
-    };
-    let title_chess = {
-        let t = s.window.title.to_ascii_lowercase();
-        t.contains("chess.com") || t.contains("lichess") || t.contains("chess")
-    };
-    let doc_urls: Vec<String> = s
-        .nodes
-        .iter()
-        .filter(|n| n.role == "doc")
-        .filter_map(|n| n.value.as_deref())
-        .map(|u| {
-            u.split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_ascii_lowercase()
-        })
-        .filter(|u| !u.is_empty())
-        .collect();
-
-    let has_chess_doc = doc_urls
-        .iter()
-        .any(|u| u.contains("chess.com") || u.contains("lichess.org"));
-    if !has_chess_doc {
-        if title_chess && doc_urls.is_empty() && chess_board_rect(s).is_some() {
-            return PageKind::HumanOrUnknown;
-        }
-        return PageKind::None;
-    }
-
-    if binding(s).is_ok() {
-        return PageKind::VerifiedBot;
-    }
-
-    // Any live/human/daily/online game URL or Lichess is always HumanOrUnknown.
-    let human_url = doc_urls.iter().any(|u| {
-        u.contains("lichess.org")
-            || u.contains("/game/live")
-            || u.contains("/game/daily")
-            || u.contains("/live")
-            || u.contains("/play/online")
-            || u.contains("/game/")
-    });
-    if human_url || chess_board_rect(s).is_some() {
-        return PageKind::HumanOrUnknown;
-    }
-
-    // Explicit lobby/setup URLs with NO active board.
-    let lobby_url = doc_urls.iter().any(|u| {
-        matches!(
-            u.as_str(),
-            "https://www.chess.com"
-                | "https://chess.com"
-                | "https://www.chess.com/home"
-                | "https://chess.com/home"
-                | "https://www.chess.com/play"
-                | "https://chess.com/play"
-                | "https://www.chess.com/play/computer"
-                | "https://chess.com/play/computer"
-                | "https://www.chess.com/puzzles"
-                | "https://chess.com/puzzles"
-        )
-    });
-    if lobby_url {
-        PageKind::Lobby
-    } else {
-        PageKind::HumanOrUnknown
-    }
+pub(crate) fn chess_surface(s:&UiSnapshot)->bool{
+ let title=s.window.title.to_ascii_lowercase();
+ title.contains("chess")||s.nodes.iter().filter(|n|n.role=="doc").any(|n|{
+ let url=n.value.as_deref().unwrap_or("").to_ascii_lowercase();
+ url.contains("chess.com")||url.contains("lichess.org")
+ })
 }
 
-fn is_chess_advice_or_move(words: &[&str], g: &str) -> bool {
-    let has = |w: &str| words.contains(&w);
-    let advice_words = [
-        "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate", "blunder",
-        "eval", "evaluate", "engine", "stockfish", "best", "winning", "castle", "promote",
-        "capture", "knight", "bishop", "rook", "queen", "king", "pawn", "fork", "pin",
-    ]
-    .iter()
-    .any(|w| has(w));
-    let square_click = has("click")
-        && words
-            .iter()
-            .any(|w| w.len() == 2 && matches!(w.as_bytes()[0], b'a'..=b'h') && matches!(w.as_bytes()[1], b'1'..=b'8'));
-    let algebraic_to = words.contains(&"to")
-        && words
-            .iter()
-            .any(|w| w.len() == 2 && matches!(w.as_bytes()[0], b'a'..=b'h') && matches!(w.as_bytes()[1], b'1'..=b'8'));
-    advice_words
-        || square_click
-        || algebraic_to
-        || g.contains("best move")
-        || g.contains("what should i play")
-        || g.contains("help me out")
+// Only return a single, fully specified navigation operation. Never pass
+// an ambiguous continuation to a provider with a live board in context.
+pub(crate) fn navigation(goal:&str)->Option<(&'static str,serde_json::Value)>{
+ let cmd=goal.trim().trim_end_matches(['.','!','?']).to_ascii_lowercase();
+ let cmd=cmd.strip_prefix("please ").unwrap_or(&cmd);
+ if cmd.contains([',',';','\n'])||cmd.split_whitespace().any(|w|matches!(w,"and"|"then"|"play"|"move"|"click"|"hint"|"analyze"|"analyse"|"analysis"|"suggest"|"best"|"checkmate"|"board"|"evaluate"|"strategy"|"chess"|"instead"|"not"|"don't")|| (w.len()==2 && matches!(w.as_bytes(),[b'a'..=b'h',b'1'..=b'8']))){return None}
+ if cmd=="switch tab"||cmd=="switch tabs"{return Some(("hotkey",serde_json::json!({"keys":"ctrl+tab"})))}
+ if let Some((op,target))=cmd.split_once(' '){
+ if matches!(op,"maximize"|"minimize"|"restore"|"close")&&matches!(target,"this window"|"window"|"browser"|"edge"|"the window"|"the browser"){
+ return Some(("window_control",serde_json::json!({"action":op})))
+ }
+ }
+ if matches!(cmd,"minimize"|"maximize"|"restore"){return Some(("window_control",serde_json::json!({"action":cmd})))}
+ if let Some(t)=cmd.strip_prefix("switch to ").or_else(||cmd.strip_prefix("switch tab to ")){
+ if !t.is_empty()&&t.split_whitespace().count()<=5 && !matches!(t,"next tab"|"previous tab"){
+ return Some(("switch_tab",serde_json::json!({"target":t.trim_end_matches(" tab")})))
+ }
+ }
+ let (tool,args)=crate::local::launch_with_catalog_state(goal,true,None)?;
+ match tool{
+ "scroll"|"switch_tab"=>Some((tool,args)),
+ "open_url" if matches!(cmd.split_whitespace().next(),Some("open"|"go"|"launch")) && args["url"].as_str().is_some_and(|v|v.starts_with("https://")||v.starts_with("http://"))=>Some((tool,args)),
+ "hotkey" if matches!(args["keys"].as_str(),Some("ctrl+w"|"cmd+w"|"ctrl+t"|"ctrl+tab"|"ctrl+shift+tab"|"alt+left"|"alt+right"|"ctrl+r"|"ctrl+shift+t"|"f5"|"cmd+["|"cmd+]"))=>Some((tool,args)),
+ _=>None
+ }
 }
-
-fn is_safe_escape_command(words: &[&str]) -> bool {
-    let has = |w: &str| words.contains(&w);
-    if [
-        "play", "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate",
-        "click", "drag", "castle", "promote", "capture", "take", "blunder", "eval", "evaluate",
-        "engine", "stockfish", "best", "winning", "reply", "respond", "answer",
-    ]
-    .iter()
-    .any(|w| has(w))
-    {
-        return false;
-    }
-    (has("tab") && (has("close") || has("switch") || has("new") || has("open") || has("next") || has("previous") || has("prev")))
-        || has("minimize")
-        || has("maximize")
-        || has("restore")
-        || has("refresh")
-        || has("reload")
-        || (has("go") && (has("back") || has("forward")))
-        || (has("switch") && has("to"))
-        || (has("close") && (has("window") || has("edge") || has("chrome") || has("browser")))
-}
-
-fn is_site_launch(words: &[&str], g: &str) -> bool {
-    let has = |w: &str| words.contains(&w);
-    (has("open") || has("launch") || (has("go") && has("to")) || has("visit"))
-        && (g.contains("chess.com")
-            || g.contains("chess dot")
-            || (has("chess") && !has("move") && !has("hint") && !has("play")))
-}
-
 pub(crate) fn is_ambiguous_nav_prefix(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let words: Vec<&str> = lower
@@ -1082,65 +905,31 @@ pub(crate) fn is_ambiguous_nav_prefix(text: &str) -> bool {
 
 pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let g = goal.to_ascii_lowercase();
-    let words = g
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>();
-    let page = classify_page(s);
-
-    // 1. Escape browser/window commands ("close this tab", "next tab", "switch to YouTube") always work.
-    if is_safe_escape_command(&words) && !words.contains(&"chess") && !words.contains(&"lichess") {
+    let words = g.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    let page = s.is_some_and(chess_surface);
+    if page && navigation(goal).is_some() {
         return Route::Desktop;
     }
-
-    // 2. Site launch ("Open chess.com", "Open chess dot com", "Open chess dot") allowed when NOT on a human/unknown game.
-    if page != PageKind::HumanOrUnknown && is_site_launch(&words, &g) {
-        return Route::Desktop;
-    }
-
-    // 3. Explicit chess game request routes to verified bot board engine (or Deny if unverified).
-    if requested(goal) {
+    let has = |w: &str| words.contains(&w);
+    let board_command = page && matches!(words.as_slice(),
+        ["play"] | ["play","now"] | ["start","playing"] | ["play","it"] | ["play","for","me"] | ["play","this","game"] | ["play","the","game"] |
+        ["continue","playing"] | ["continue","the","game"]);
+    if requested(goal) || board_command {
         return Route::Board;
     }
-
-    // 4. Page-first classification.
-    match page {
-        PageKind::VerifiedBot => Route::Board,
-        PageKind::HumanOrUnknown => {
-            if is_chess_advice_or_move(&words, &g) || words.contains(&"chess") || g.contains("lichess") {
-                Route::Deny
-            } else {
-                // Unrelated/ambient speech on a live/unknown game: silently ignore (0 cloud calls, no error).
-                Route::Ignore
-            }
-        }
-        PageKind::Lobby => {
-            if is_chess_advice_or_move(&words, &g) {
-                Route::Deny
-            } else {
-                Route::Desktop
-            }
-        }
-        PageKind::None => {
-            if words.contains(&"chess") || g.contains("lichess") || words.contains(&"checkmate") {
-                if is_chess_advice_or_move(&words, &g)
-                    || words.contains(&"play")
-                    || words.contains(&"checkmate")
-                {
-                    return Route::Deny;
-                }
-            }
-            if (words.contains(&"sudoku")
-                || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
-                && words
-                    .iter()
-                    .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
-            {
-                return Route::Puzzle;
-            }
-            Route::Desktop
-        }
+    if (page || has("chess")) && (has("hint") || has("suggest") || has("analyze")
+        || has("analyse") || has("move") || (has("best") && has("move")) || g.contains("what should i play")) {
+        return Route::Hint;
     }
+    if (words.contains(&"sudoku")
+        || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
+        && words
+            .iter()
+            .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
+    {
+        return Route::Puzzle;
+    }
+    Route::Desktop
 }
 #[cfg(test)]
 mod safety {
@@ -1182,30 +971,41 @@ mod safety {
         s
     }
     #[test]
-    fn requires_bot_and_game_id() {
-        let mut s = page("https://www.chess.com/play/computer");
-        // Real Edge `/play/computer` sessions omit `game-id-*`, so fall back cleanly to "play-computer".
-        assert_eq!(binding(&s).unwrap().id, "play-computer");
-        s.nodes[0].value = Some("https://www.chess.com/play/computer/Dark-Square-Knight-BOT".into());
-        assert_eq!(binding(&s).unwrap().id, "Dark-Square-Knight-BOT");
-        s.nodes[0].value = Some("https://www.chess.com/play/computer/Dark-Square-Knight-BOT/extra".into());
-        assert!(binding(&s).is_err());
-        s.nodes[0].value = Some("https://www.chess.com/play/computer".into());
-        s.nodes[1].automation_id = "game-id-42".into();
-        let setup = binding(&s).unwrap();
-        assert_eq!(setup.id, "42");
-        s.nodes[0].value = Some("https://chess.com/game/computer/42?x=1".into());
-        let game = binding(&s).unwrap();
-        assert_ne!(setup, game);
-        s.nodes[0].id = "page-2".into();
-        assert_ne!(binding(&s).unwrap(), game);
-        s.nodes.pop();
-        assert!(binding(&s).is_err());
+    fn edge_orientation_and_recovery(){
+ let mut s=page("https://www.chess.com/game/computer/42");
+ s.nodes[2].automation_id="player-top-bot".into();s.nodes[2].name="Opponent 1".into();
+ assert!(binding(&s).is_ok());
+ let r=s.nodes[1].rect;
+ for (name,x,y) in [("a",205,570),("1",665,570),("White Pawn",230,508),("Black Pawn",230,210),("Avatar",209,610)]{
+ s.nodes.push(UiNode{role:if name=="Avatar"{"img"}else{"text"}.into(),name:name.into(),rect:Rect{left:x,top:y,right:x+10,bottom:y+10},..Default::default()});
+ }
+ assert_eq!(verified_side(&s,r,&Board::default()).unwrap(),Color::White);
+ s.nodes[4].name="8".into();assert!(verified_side(&s,r,&Board::default()).is_err());
+ s.nodes[4].name="1".into();s.nodes[5].name="Black Pawn".into();assert!(verified_side(&s,r,&Board::default()).is_err());
+ assert_eq!(remap(r,Rect{left:10,top:0,right:810,bottom:800},230,150).unwrap(),(60,50));
+ assert!(replay(["1.","e4"].into_iter(),&["e4".into(),"e5".into()]).is_none());
+ assert!(replay(["1.","e4"].into_iter(),&[]).is_some());
+ assert_eq!(replay(["1. e4 e5","2. Nf3"].into_iter(),&[]).unwrap().1.len(),3);
+ }
+ #[test]
+    fn local_engine_is_independent_of_opponent_metadata() {
+        for url in ["https://www.chess.com/play/computer", "https://www.chess.com/play/computer/slug",
+                    "https://www.chess.com/game/live/39", "https://lichess.org/xyz"] {
+            let mut s = page(url);
+            s.nodes.pop();
+            let initial = binding(&s).unwrap();
+            s.nodes[0].id = "page-2".into();
+            assert_ne!(initial, binding(&s).unwrap());
+            s.nodes.push(UiNode {role:"link".into(),name:"Explorer".into(),
+                value:Some("https://www.chess.com/analysis/explorer?color=black".into()),..Default::default()});
+            assert_eq!(verified_side(&s,s.nodes[1].rect,&Board::default()).unwrap(),Color::Black);
+        }
     }
     #[test]
     fn conflicting_ids_and_boards_stop() {
         let mut s = page("https://chess.com/game/computer/42");
         s.nodes[1].automation_id = "game-id-8".into();
+        s.nodes[2].automation_id = "game-id-9".into();
         assert!(binding(&s).is_err());
         s.nodes[1].automation_id.clear();
         let mut other = s.nodes[1].clone();
@@ -1214,199 +1014,22 @@ mod safety {
         assert!(binding(&s).is_err());
     }
     #[test]
-    fn unsafe_pages_have_no_dispatch() {
-        let mut cloud = 0;
-        let mut moves = 0;
-        for url in [
-            "https://www.chess.com/game/live/12",
-            "https://chess.com/game/daily/7",
-            "https://chess.com/game/computerized/23",
-            "https://chess.com.evil.test/game/computer/1",
-            "http://chess.com/game/computer/42",
-            "https://chess.com/game/computer/",
-            "https://chess.com/game/computer/42/extra",
-            "",
-        ] {
-            let mut s = page(url);
-            for _ in 0..2 {
-                for goal in ["play chess", "checkmate him", "suggest a move", "click e4"] {
-                    match route(goal, Some(&s)) {
-                        Route::Board => moves += binding(&s).is_ok() as usize,
-                        Route::Desktop => cloud += 1,
-                        Route::Deny | Route::Ignore => {}
-                        Route::Puzzle => panic!(),
-                    }
-                }
-                s.nodes.push(
-                    page("https://www.chess.com/game/computer/42")
-                        .nodes
-                        .remove(0),
-                );
-            }
-        }
-        assert_eq!((moves, cloud), (0, 0));
-        assert!(requested("play chess"));
-    }
-
-    #[test]
-    fn browser_commands_allowed_on_chess_pages_without_allowing_moves() {
-        let live = page("https://www.chess.com/game/live/12345");
-        for goal in [
-            "close this tab",
-            "switch to YouTube",
-            "minimize Edge",
-            "maximize window",
-            "go back",
-            "refresh",
-            "new tab",
-        ] {
-            assert_eq!(route(goal, Some(&live)), Route::Desktop, "goal={goal}");
-        }
-        for goal in [
-            "close tab and suggest a move",
-            "switch to best move",
-            "what should I play",
-            "analyze this position",
-            "click e4",
-            "hint",
-            "play chess",
-        ] {
-            assert_ne!(route(goal, Some(&live)), Route::Desktop, "goal={goal}");
-        }
-        // On Chess.com home/lobby pages (NO active board!), allow navigating to bots!
-        let mut home = page("https://www.chess.com/home");
-        home.nodes.retain(|n| n.role != "img");
-        for goal in [
-            "Open chess.com",
-            "Open chess dot com",
-            "Open chess dot",
-            "Click Playbots",
-            "Go to playbots",
-            "Go to play bot",
-            "Click play computer",
-            "select a bot",
-            "start game",
-            "next tab",
-            "Just a little bit.",
-        ] {
-            assert_eq!(route(goal, Some(&home)), Route::Desktop, "home goal={goal}");
-        }
-        // Live human game: moves/advice denied, unrelated speech silently ignored (NOT Desktop!).
-        assert_eq!(route("knight to f3", Some(&live)), Route::Deny);
-        assert_eq!(route("click e4", Some(&live)), Route::Deny);
-        assert_eq!(route("go to playbots", Some(&live)), Route::Ignore);
-        assert_eq!(route("Just a little bit.", Some(&live)), Route::Ignore);
-        // `/play/online` with a board is HumanOrUnknown, NOT a safe lobby!
-        let online = page("https://www.chess.com/play/online");
-        assert_eq!(classify_page(Some(&online)), PageKind::HumanOrUnknown);
-        assert_eq!(route("knight to f3", Some(&online)), Route::Deny);
-        assert_eq!(route("Click Playbots", Some(&online)), Route::Ignore);
-        // Background chess tab with YouTube active must stay PageKind::None!
-        let mut yt = UiSnapshot::default();
-        yt.window.title = "YouTube - Microsoft Edge".into();
-        yt.nodes.push(UiNode {
-            role: "doc".into(),
-            value: Some("https://www.youtube.com".into()),
-            ..Default::default()
-        });
-        assert_eq!(classify_page(Some(&yt)), PageKind::None);
-        assert_eq!(route("Open chess.com", Some(&yt)), Route::Desktop);
-        assert_eq!(route("pause the video", Some(&yt)), Route::Desktop);
-    }
-
-    #[test]
-    fn verified_side_falls_back_to_unambiguous_board_coords() {
-        let r = Rect { left: 200, top: 120, right: 680, bottom: 600 };
-        let mut s = page("https://www.chess.com/game/computer/42");
-        s.nodes.push(UiNode {
-            role: "img".into(),
-            name: "Avatar me".into(),
-            rect: Rect { left: 210, top: 610, right: 245, bottom: 650 },
-            ..Default::default()
-        });
-        // Neither white nor black coordinates -> rejected.
-        assert!(verified_side(&s, r).is_err());
-
-        // Add White corner coordinate `a` -> accepted without Explorer link.
-        s.nodes.push(UiNode {
-            role: "text".into(),
-            name: "a".into(),
-            rect: Rect { left: 205, top: 580, right: 220, bottom: 595 },
-            ..Default::default()
-        });
-        assert_eq!(verified_side(&s, r).unwrap(), Color::White);
-
-        // Conflicting Explorer link saying black -> rejected!
-        s.nodes.push(UiNode {
-            role: "link".into(),
-            name: "Explorer".into(),
-            value: Some("https://www.chess.com/analysis/explorer?color=black".into()),
-            ..Default::default()
-        });
-        assert!(verified_side(&s, r).is_err());
+    fn unrelated_speech_does_not_start_play() {
+        let s = page("https://chess.com/game/live/42");
+        assert_eq!(route("play chess",Some(&s)), Route::Board);
+        assert_eq!(route("hint",Some(&s)), Route::Hint);
+        assert_eq!(route("please open chess.com",Some(&s)), Route::Desktop);
+        assert_eq!(route("what time is it",Some(&s)), Route::Desktop);
     }
 }
 
-use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
-pub(crate) struct GameGate {
-    gate: ExecutionGate,
-    window: WindowBinding,
-    epoch: u64,
-    generation: u64,
-    seq: u64,
-}
-impl GameGate {
-    fn window(s: &UiSnapshot) -> WindowBinding {
-        WindowBinding {
-            hwnd: s.window.hwnd,
-            title: s.window.title.clone(),
-            process_name: s.window.process_name.clone(),
-        }
-    }
-    pub fn new(s: &UiSnapshot, hub: &SteeringHub) -> Self {
-        Self {
-            gate: ExecutionGate::new(),
-            window: Self::window(s),
-            epoch: hub.cancel_epoch(),
-            generation: hub.intent_generation(),
-            seq: 0,
-        }
-    }
-    pub fn check(
-        &mut self,
-        s: &UiSnapshot,
-        hub: &SteeringHub,
-        tool: &str,
-        args: serde_json::Value,
-    ) -> Result<()> {
-        self.seq += 1;
-        self.gate.note_dom_refreshed();
-        ensure!(
-            !hub.is_cancelled()
-                && !hub.is_paused()
-                && self
-                    .gate
-                    .check_intent_generation(self.generation, hub.intent_generation())
-                    == GateVerdict::Allow,
-            "Interrupted game"
-        );
-        let verdict = self.gate.check_and_commit(&DispatchCheck {
-            key: ActionKey {
-                run_id: s.nodes[0].id.clone(),
-                plan_revision: 0,
-                seq: self.seq,
-            },
-            action_cancel_generation: self.epoch,
-            current_cancel_generation: hub.cancel_epoch(),
-            action_dom_generation: self.gate.dom_generation(),
-            provider_ready: true,
-            tool,
-            args: &args,
-            bound_window: Some(&self.window),
-            current_window: Some(&Self::window(s)),
-            consequential_authorized: false,
-        });
-        ensure!(verdict == GateVerdict::Allow, "Input blocked: {verdict:?}");
-        Ok(())
-    }
+use crate::games::{Category,GameGate};
+#[test]fn navigation_is_separate_from_assistance(){
+ let mut page=UiSnapshot::default();page.window.title="Chess.com".into();
+ for cmd in ["close this tab","switch to YouTube","minimize Edge","go back","scroll down","switch tab","maximize","open https://example.org"]{
+ assert_eq!(route(cmd,Some(&page)),Route::Desktop,"{cmd}");
+ }
+ for cmd in ["suggest a move","analyze this position","hint"]{
+ assert_eq!(route(cmd,Some(&page)),Route::Hint,"{cmd}");
+ }
 }

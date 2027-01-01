@@ -1,4 +1,5 @@
 //! All indices are logical row-major cells. No desktop coordinates survive a key.
+mod canvas;
 type Grid = [u8; 81];
 const ALL: u16 = 0x3fe;
 fn unit(i: usize) -> [usize; 3] {
@@ -201,6 +202,12 @@ impl Puzzle {
                 ensure!(selected.replace(i).is_none(), "Multiple focused cells");
             }
         }
+        if !seen.contains(&true){
+            ensure!(notes==Some(false)&&mistakes.is_some(),"Verify notes off and the mistake counter");
+            let (d,f,index,boxes)=canvas::read(s)?;
+            digits=d;fixed=f;selected=Some(index);rects=boxes;
+            seen.fill(true);
+        }
         ensure!(
             seen.iter().all(|v| *v),
             "Need 81 accessible cells; no blind clicks"
@@ -251,8 +258,9 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let epoch = hub.cancel_epoch();
     let generation = hub.intent_generation();
-    let read = || async {
-        let s = exec.uia.game_document().await?;
+    let observe = |reset:bool| async move {
+        ensure!(!hub.is_cancelled() && !hub.is_paused() && generation==hub.intent_generation() && epoch==hub.cancel_epoch(),"Interrupted puzzle");
+        let s = if reset{exec.uia.reacquire_game().await?}else{exec.uia.game_document().await?};
         ensure!(
             s.window.hwnd == hwnd && !cfg.is_app_excluded(&s.window.process_name, &s.window.title),
             "Puzzle window changed"
@@ -260,8 +268,17 @@ pub(crate) async fn run(
         let (puzzle, rects) = Puzzle::read(&s)?;
         Ok::<_, anyhow::Error>((puzzle, s, rects))
     };
-    let (mut current, start, _) = read().await?;
-    let mut gate = crate::bot::GameGate::new(&start, hub);
+    let budget=std::sync::atomic::AtomicU8::new(0);
+    let read=||async {
+        let first=observe(false).await;
+        if first.is_ok()||budget.fetch_add(1,std::sync::atomic::Ordering::Relaxed)>=2{return first}
+
+        tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+        observe(true).await
+    };
+    let (mut current, start, _) = observe(true).await?;
+    ensure!(read().await?.0==current,"Unstable initial clues or selection");
+    let mut gate = crate::games::GameGate::new(crate::games::Category::StaticPuzzle,&start, hub);
     let t = std::time::Instant::now();
     let solution =
         solve(current.digits).context("Puzzle is inconsistent, ambiguous or over budget")?;
@@ -415,6 +432,7 @@ fn recover_digits(s: &UiSnapshot, rects: &[glide_uia::Rect; 81], digits: &mut Gr
             height,
         },
     )?;
+    tracing::info!(bytes_captured=frame.bgra.len(),"Accessible clue crop");
     let glyph = |i: usize| {
         let mut bits = Vec::new();
         for y in 0..24 {

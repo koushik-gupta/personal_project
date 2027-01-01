@@ -65,6 +65,8 @@ impl Drop for ComGuard {
 }
 
 pub(super) struct Backend {
+    game_regions:Vec<IUIAutomationElement>,
+    game_children:Vec<IUIAutomationElement>,
     game_doc: Option<IUIAutomationElement>,
     game_id: u64,
     move_tail: Option<(IUIAutomationElement,String)>,
@@ -151,7 +153,17 @@ impl Backend {
     }
     // Game-only observation. Flat snapshots cannot distinguish an ad frame from
     // the active page. Preserve the actual COM element across observations.
-    pub fn game_document(&mut self) -> Result<UiSnapshot> {
+    pub fn game_document(&mut self,reset:bool) -> Result<UiSnapshot> {
+        if reset{self.game_regions.clear();self.game_children.clear();}
+        if !self.game_regions.is_empty(){
+            match self.observe_game(true){
+                Ok(page)=>return Ok(page),
+                Err(_)=>{self.game_regions.clear();self.game_children.clear();}
+            }
+        }
+        self.observe_game(false)
+    }
+    fn observe_game(&mut self,targeted:bool)->Result<UiSnapshot>{
         unsafe {
             let hwnd = GetForegroundWindow();
             let window = window_info_from_hwnd(hwnd, true);
@@ -169,6 +181,27 @@ impl Backend {
             );
             let root = self.automation.ElementFromHandle(hwnd)?;
             let walker = self.automation.RawViewWalker()?;
+            let doc=if targeted{
+                let old=self.game_doc.as_ref().context("No cached game")?;
+                let shallow=build_cache_request(&self.automation)?;
+                shallow.SetTreeScope(windows::Win32::UI::Accessibility::TreeScope(TreeScope_Element.0|TreeScope_Children.0))?;
+                let fresh=old.BuildUpdatedCache(&shallow)?;
+                let children=fresh.GetCachedChildren()?;
+                anyhow::ensure!(!fresh.CachedIsOffscreen()?.as_bool() && children.Length()? as usize==self.game_children.len() &&
+                    get_cached_string(&fresh,UIA_ValueValuePropertyId)==get_cached_string(old,UIA_ValueValuePropertyId),"Game structure changed");
+                for (i,child) in self.game_children.iter().enumerate(){
+                    anyhow::ensure!(self.automation.CompareElements(child,&children.GetElement(i as i32)?)?.as_bool(),"Game root replaced");
+                }
+                let mut parent=fresh.clone();
+                let mut attached=false;
+                for _ in 0..64{
+                    parent=walker.GetParentElement(&parent)?;
+                    if self.automation.CompareElements(&parent,&root)?.as_bool(){attached=true;break}
+                    anyhow::ensure!(parent.CurrentControlType()?!=UIA_DocumentControlTypeId,"Game became nested");
+                }
+                anyhow::ensure!(attached,"Detached game");
+                fresh
+            }else{
             let cond = build_roles_condition(&self.automation, &["doc"])?;
             let docs = root.FindAllBuildCache(TreeScope_Subtree, &cond, &self.cache_req)?;
             let mut top = None;
@@ -197,14 +230,16 @@ impl Backend {
                 )?;
             }
             let doc = top.ok_or_else(|| anyhow!("Missing top-level document"))?;
+            doc
+            };
             if !self.game_doc.as_ref().is_some_and(|old| {
                 self.automation
                     .CompareElements(old, &doc)
                     .is_ok_and(|v| v.as_bool())
             }) {
                 self.game_id += 1;
-                self.game_doc = Some(doc.clone());
             }
+            self.game_doc=Some(doc.clone());
             let mut main = extract_node(&doc, 0, &window.rect)
                 .ok_or_else(|| anyhow!("Document not visible"))?
                 .0;
@@ -212,8 +247,21 @@ impl Backend {
             let mut nodes = vec![main];
             let req = build_cache_request(&self.automation)?;
             req.SetTreeScope(TreeScope_Subtree)?;
-            let cached = doc.BuildUpdatedCache(&req)?;
-            let mut stack = vec![(cached, true)];
+            let mut stack=Vec::new();
+            let mut acquired=None;
+            if targeted{
+                for region in self.game_regions.iter().rev(){
+                    let fresh=region.BuildUpdatedCache(&req)?;
+                    anyhow::ensure!(fresh.CachedControlType()?==region.CachedControlType()? && fresh.CachedAutomationId()?==region.CachedAutomationId()?,"Region replaced");
+                    stack.push((fresh,false));
+                }
+            }else{
+                let cached=doc.BuildUpdatedCache(&req)?;
+                let children=cached.GetCachedChildren()?;
+                self.game_children=(0..children.Length()?).map(|i|children.GetElement(i)).collect::<windows::core::Result<Vec<_>>>()?;
+                acquired=Some(game_regions(&cached)?);
+                stack.push((cached,true));
+            }
             self.move_tail = None;
             let mut following = 0;
             let mut visited = 0;
@@ -268,6 +316,9 @@ impl Backend {
                     && get_cached_string(&fresh, UIA_ValueValuePropertyId) == nodes[0].value,
                 "Document changed during observation"
             );
+            if let Some(regions)=acquired{self.game_regions=regions;}
+            let bytes_captured=nodes.iter().map(|n|n.name.len()+n.value.as_deref().unwrap_or("").len()+n.automation_id.len()).sum::<usize>();
+            tracing::info!(uia_full_dumps=(!targeted) as u8,uia_targeted_reads=targeted as u8,bytes_captured,visited,"game UIA text payload");
             Ok(UiSnapshot {
                 window,
                 nodes,
@@ -288,7 +339,7 @@ impl Backend {
         let cache_req = build_cache_request(&automation)?;
         Ok(Self {
             element_cache: HashMap::new(),
-            game_doc: None, game_id: 0, move_tail:None,
+            game_regions:Vec::new(),game_children:Vec::new(),game_doc: None, game_id: 0, move_tail:None,
             woken_hwnds: HashSet::new(),
             cache_req,
             automation,
@@ -1741,4 +1792,42 @@ pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.list
+}
+
+// Worker-thread COM handles, never an old snapshot. Only game containers
+// receive subtree requests. Keep document order for SAN reconstruction.
+fn game_regions(doc:&IUIAutomationElement)->Result<Vec<IUIAutomationElement>>{
+ fn walk(e:&IUIAutomationElement,depth:usize,out:&mut Vec<IUIAutomationElement>,count:&mut usize)->Result<bool>{
+ unsafe{
+ *count+=1;
+ anyhow::ensure!(depth<96&&*count<=6000,"Oversized game tree");
+ let role=e.CachedControlType()?;
+ if depth>0 && role==UIA_DocumentControlTypeId{return Ok(false)}
+ let id=e.CachedAutomationId()?.to_string().to_ascii_lowercase();
+ let name=if e.CachedIsPassword()?.as_bool(){String::new()}else{e.CachedName()?.to_string().to_ascii_lowercase()};
+ let row=role==UIA_TextControlTypeId && name.ends_with('.')&&name.trim_end_matches('.').parse::<u16>().is_ok();
+ let start=out.len();
+ let mut rows=0;
+ if let Ok(children)=e.GetCachedChildren(){
+ for i in 0..children.Length()?{
+ if walk(&children.GetElement(i)?,depth+1,out,count)?{rows+=1}
+ }
+ }
+ let r=e.CachedBoundingRectangle()?;
+ let size=r.right-r.left;
+ let board=size>=225&&(size-(r.bottom-r.top)).abs()<=24;
+ let group=["move-list","movelist","game-status","dialog","game-board","chessboard","sudoku-board","player-top","player-bottom","game-controls"].iter().any(|key|id.contains(key));
+ // The first common ancestor of numbered rows tracks appended siblings.
+ if depth>0 && (rows>=2 || group || board || name.starts_with("row ") || id.starts_with("game-id-") || role==UIA_WindowControlTypeId){
+ out.truncate(start);out.push(e.clone());return Ok(false)
+ }
+ if depth>0 && start==out.len() && (row||role==UIA_ButtonControlTypeId||role==UIA_ImageControlTypeId||role==UIA_TextControlTypeId||role==UIA_CheckBoxControlTypeId||name=="explorer"||name.starts_with("notes")||name.starts_with("mistakes")||id.contains("opponent")||e.CachedHasKeyboardFocus()?.as_bool()){
+ out.push(e.clone());
+ }
+ Ok(row||rows>0)
+ }
+ }
+ let mut regions=Vec::new();
+ walk(doc,0,&mut regions,&mut 0)?;
+ Ok(regions)
 }

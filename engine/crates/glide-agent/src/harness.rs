@@ -175,6 +175,9 @@ pub struct AgentRunOutcome {
 
 #[derive(Clone)]
 pub struct AgentHarness {
+    #[cfg(test)]
+    offline_game: Option<Arc<OfflineGame>>,
+
     pub providers: ProviderEngine,
     pub executor: ToolExecutor,
     pub traces: TraceStore,
@@ -202,6 +205,8 @@ impl AgentHarness {
         hub: SteeringHub,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            offline_game: None,
             providers,
             executor,
             traces,
@@ -792,7 +797,9 @@ impl AgentHarness {
         let mut strong_plan = String::new();
         let app_notes = glide_core::AppNotesStore::load();
         'planning: loop {
-            if cfg.model.trim().is_empty() && crate::bot::route(&input.text,last_snap.as_ref())==crate::bot::Route::Desktop {
+            if cfg.model.trim().is_empty()
+                && crate::bot::route(&input.text,last_snap.as_ref())==crate::bot::Route::Desktop
+                && !(last_snap.as_ref().is_some_and(crate::bot::chess_surface) && crate::bot::navigation(&input.text).is_some()) {
                 final_summary = "No model selected. Choose a model in Settings.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
                 break;
@@ -1086,22 +1093,9 @@ impl AgentHarness {
             if route != Route::Desktop {
                 game_mode = Some(route);
             }
-            if route == Route::Ignore {
-                // Unrelated/ambient speech on a human/unknown chess page: silent no-op (0 cloud calls, no error).
-                self.live_status.write().activity = Activity::Idle;
-                final_summary.clear();
-                break;
-            }
-            if route == Route::Deny
-                && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
-                && !crate::local::is_scroll_command(&input.text)
-            {
-                final_summary = "Chess assistance requires a verified computer opponent.".into();
-                tracing::info!(game_mode="chess",local_eligible=false,rejection_reason=%final_summary,"Game blocked");
-                break;
-            }
-            let local_game = matches!(route, Route::Board | Route::Puzzle);
-            if local_game && !input.is_final {
+            let navigation=last_snap.as_ref().filter(|s|crate::bot::chess_surface(s)).and_then(|_|crate::bot::navigation(&input.text));
+            let local_game = matches!(route, Route::Board | Route::Hint | Route::Puzzle);
+            if (local_game || navigation.is_some()) && !input.is_final {
                 self.live_status.write().activity = Activity::Watching;
                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4))
                     .await
@@ -1134,6 +1128,21 @@ impl AgentHarness {
                 continue 'planning;
             }
 
+            if let Some((tool,args))=navigation {
+                let snap=last_snap.as_ref().unwrap();
+                if pinned_hwnd.is_some() || snap.is_excluded_window || cfg.is_app_excluded(&snap.window.process_name,&snap.window.title) {
+                    final_summary="Navigation unavailable in a pinned or private window.".into();
+                    break;
+                }
+                let approval=self.executor.approval_label(tool,&args,Some(snap));
+                if let Some(label)=approval && !self.confirm_handler.as_ref().is_some_and(|confirm|confirm(&label,&snap.window.title,&input.text)){
+                    final_summary="Navigation wasn't approved.".into(); break;
+                }
+                let result=self.browser_action(snap,tool,&args,&cfg).await;
+                final_success=result.is_ok();
+                final_summary=match result{Ok(summary)=>{local_actions_count+=1;summary},Err(e)=>e.to_string()};
+                break;
+            }
             if local_game {
                 let reason = if pinned_hwnd.is_some() {
                     Some("Game input is unavailable in pinned windows")
@@ -1178,7 +1187,7 @@ impl AgentHarness {
                     let start = tokio::select! {
                        biased;
                        _=self.hub.cancelled()=>Err(anyhow::anyhow!("Cancelled")),
-                       result=crate::bot::Game::start(snap,&self.executor.uia,&self.hub,self.executor.uia_signal.clone(),&cfg)=>result,
+                       result=self.computer_game(snap,&cfg)=>result,
                     };
                     match start {
                         Ok(game) => {
@@ -1190,21 +1199,9 @@ impl AgentHarness {
                             bot_game = Some(game)
                         }
                         Err(e) => {
-                            // Never hard-block non-human-game windows (e.g. terminal/IDE before switching
-                            // to Edge, or Chess.com `/play/computer` bot routes). Log why the fast local
-                            // engine couldn't attach and fall through to the normal agent.
-                            if !crate::bot::is_live_human_chess_page(last_snap.as_ref()) {
-                                tracing::warn!(
-                                    game_mode = "computer_chess",
-                                    local_eligible = false,
-                                    rejection_reason = %e,
-                                    "Local bot engine unavailable; falling back to agent"
-                                );
-                            } else {
-                                tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
-                                final_summary = e.to_string();
-                                break;
-                            }
+                            tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
+                            final_summary = e.to_string();
+                            break;
                         }
                     }
                 }
@@ -1213,7 +1210,18 @@ impl AgentHarness {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                     let begin = Instant::now();
+                    #[cfg(test)]
+                    if let Some(mock)=&self.offline_game {
+                        mock.moves.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                        assert!(route==Route::Hint, "unexpected offline dispatch");
+                    }
                     let mv = game.next();
+                    if route == Route::Hint {
+                        final_success = mv.is_some();
+                        final_summary = mv.map(|m| format!("Suggested move: {}", game.label(m)))
+                            .unwrap_or_else(|| "No move available for the current side.".into());
+                        break;
+                    }
                     tracing::info!(
                         game_mode = "computer_chess",
                         search_ms = begin.elapsed().as_secs_f64() * 1000.,
@@ -1224,7 +1232,7 @@ impl AgentHarness {
                         .unwrap_or_else(|| "Awaiting opponent".into());
                     let args = serde_json::json!({"move":label, "ply":game.moves.len(), "search_ms":begin.elapsed().as_millis()});
                     self.live_status.write().begin_tool("computer_chess", &args);
-                    self.set_status_text(format!("Computer chess · {label}"));
+                    self.set_status_text(format!("Local chess · {label}"));
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(
@@ -2419,28 +2427,16 @@ impl AgentHarness {
                 }
             }
 
-            // Block live human chess games at the provider boundary; allow everything else
-            // (including verified bot games and non-browser windows that haven't switched yet).
-            match crate::bot::route(&input.text, last_snap.as_ref()) {
-                crate::bot::Route::Ignore => {
-                    final_summary.clear();
-                    break;
-                }
-                crate::bot::Route::Desktop => {}
-                _ if !crate::bot::is_live_human_chess_page(last_snap.as_ref()) => {}
-                _ => {
-                    final_summary = "Chess assistance requires a verified computer opponent.".into();
-                    break;
-                }
+            // A failed/uncertain game must never cross the provider boundary.
+            if crate::bot::route(&input.text,last_snap.as_ref())!=crate::bot::Route::Desktop {
+                final_summary="The board changed. Ask again to read the new position locally.".into();
+                break;
             }
 
-            // Hold streaming partials before calling the cloud model when on any chess page
-            // or when a short navigation prefix ("Open", "Go to", "Click") hasn't named its target yet.
-            let hold_partial = !input.is_final
-                && (cfg.saves_model_requests()
-                    || crate::bot::classify_page(last_snap.as_ref()) != crate::bot::PageKind::None
-                    || crate::bot::is_ambiguous_nav_prefix(&input.text));
-            if hold_partial {
+            // Nothing local matched, so the model is next. Let the sentence end first.
+            if !input.is_final && (cfg.saves_model_requests()
+                || last_snap.as_ref().is_some_and(crate::bot::chess_surface)
+                || crate::bot::is_ambiguous_nav_prefix(&input.text)) {
                 self.live_status.write().activity = Activity::Watching;
                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4)).await {
                     PendingSpeechWake::Cancelled => {}
@@ -3295,6 +3291,8 @@ impl AgentHarness {
             needs_session = is_escalated_turn;
             used_provider = true;
             provider_turns_in_session += 1;
+            #[cfg(test)]
+            if let Some(mock)=&self.offline_game {mock.provider.fetch_add(1,std::sync::atomic::Ordering::Relaxed);anyhow::bail!("unexpected provider request");}
             model_calls_count += 1;
             let planner_req_ms = started.elapsed().as_millis() as u64;
             self.traces.update_attempt(&run_id, attempt_id, |s| {
@@ -6636,7 +6634,8 @@ pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<glide_uia::Rect> {
     snap.nodes
         .iter()
         .find(|n| {
-            n.role == "img"
+            (n.role == "img" || n.automation_id.to_ascii_lowercase().contains("board")
+                || matches!(n.name.to_ascii_lowercase().as_str(),"chessboard"|"chess board"))
                 && n.rect.width() >= 260
                 && n.rect.height() >= 260
                 && (n.rect.width() - n.rect.height()).abs() <= 24
@@ -8690,4 +8689,87 @@ fn parses_cv_changed_tile_counts_for_visual_scroll_verification() {
         parse_cv_changed_tiles("Sent scroll down x3 [CV: no visual screen change in 110ms]"),
         None
     );
+}
+
+impl AgentHarness{
+    async fn computer_game(&self,s:&UiSnapshot,cfg:&AppConfig)->Result<crate::bot::Game>{
+        #[cfg(test)]
+        if let Some(mock)=&self.offline_game{
+            return crate::bot::Game::from_document(s,mock.document.clone(),&self.hub,None,cfg);
+        }
+        crate::bot::Game::start(s,&self.executor.uia,&self.hub,self.executor.uia_signal.clone(),cfg).await
+    }
+    async fn browser_action(&self,s:&UiSnapshot,tool:&str,args:&serde_json::Value,cfg:&AppConfig)->Result<String>{
+        #[cfg(test)]
+        if let Some(mock)=&self.offline_game{
+            mock.inputs.lock().push((tool.into(),args.clone()));
+            return Ok("Mock browser action completed".into())
+        }
+        let live=self.executor.uia.foreground_window_info().await?;
+        anyhow::ensure!(s.window.hwnd==live.hwnd && s.window.title==live.title && !cfg.is_app_excluded(&live.process_name,&live.title) && !self.hub.is_paused() && !self.hub.is_cancelled(),"Foreground changed or navigation cancelled");
+        let action=self.executor.execute_observed(tool,args,Some(s),cfg,true,Some(self.hub.clone())).await?;
+        anyhow::ensure!(!action.aborted_by_user,"Cancelled");
+        Ok(action.summary)
+    }
+}
+#[cfg(test)]
+#[derive(Default)]
+struct OfflineGame{
+    document:UiSnapshot,
+    provider:std::sync::atomic::AtomicUsize,
+    moves:std::sync::atomic::AtomicUsize,
+    inputs:parking_lot::Mutex<Vec<(String,serde_json::Value)>>,
+}
+#[tokio::test]
+async fn offline_chess_harness(){
+    use std::sync::atomic::Ordering;
+    // Incomplete boards never trigger a cloud retry, regardless of URL.
+    for url in ["https://www.chess.com/game/live/39","https://lichess.org/abc","https://www.chess.com/game/computer/8"]{
+        let mut s=UiSnapshot::default();
+        s.window.hwnd=8;s.window.title="Chess".into();s.window.process_name="msedge.exe".into();
+        s.nodes.push(glide_uia::UiNode{id:"page-1".into(),role:"doc".into(),value:Some(url.into()),..Default::default()});
+        if url.ends_with("/8"){s.nodes.push(glide_uia::UiNode{automation_id:"game-id-999".into(),..Default::default()});}
+        let mock=Arc::new(OfflineGame{document:s.clone(),..Default::default()});
+        let exec=ToolExecutor::new(glide_uia::UiaEngine::start().unwrap(),None,glide_cursor::AppCatalog::default());
+        let mut agent=AgentHarness::new(ProviderEngine::new(),exec,TraceStore::new(),SteeringHub::new());
+        agent.offline_game=Some(mock.clone());
+        let mut cfg=AppConfig::default();cfg.pointer_independent_mode=false;cfg.model="offline".into();
+        for (goal,ok) in [("play chess",false),("give me a hint",false),("analyze my game",false),("close this tab",true),("switch tab",true)]{
+            agent.preparer.store_snapshot(s.clone());
+            let mut rx=agent.hub.subscribe();
+            let event=SteerEvent::text_final(goal,goal.split_whitespace().count());
+            let result=agent.run_with_events(event,cfg.clone(),None,None,&mut rx).await.unwrap();
+            assert_eq!(result.success,ok,"{goal}: {}",result.summary);
+            assert_eq!(mock.provider.load(Ordering::SeqCst),0);
+            assert_eq!(mock.moves.load(Ordering::SeqCst),0);
+            if !ok{assert!(mock.inputs.lock().is_empty());}
+        }
+        let log=mock.inputs.lock();assert_eq!(log.len(),2);assert_eq!(log[0].1["keys"],"ctrl+w");assert_eq!(log[1].1["keys"],"ctrl+tab");
+    }
+}
+
+#[tokio::test]
+async fn offline_local_hint_without_opponent_metadata() {
+    use glide_uia::{UiNode,Rect};
+    let mut s=UiSnapshot::default();
+    s.window.hwnd=8;
+    s.window.title="Chess".into();
+    s.window.process_name="msedge.exe".into();
+    s.nodes=vec![
+        UiNode{id:"page-1".into(),role:"doc".into(),value:Some("https://www.chess.com/play/computer/example".into()),..Default::default()},
+        UiNode{role:"img".into(),rect:Rect{left:10,top:10,right:490,bottom:490},..Default::default()},
+        UiNode{role:"text".into(),name:"1. e4 e5".into(),..Default::default()},
+        UiNode{role:"link".into(),name:"Explorer".into(),value:Some("https://www.chess.com/analysis/explorer?color=white".into()),..Default::default()},
+    ];
+    let mock=Arc::new(OfflineGame{document:s.clone(),..Default::default()});
+    let exec=ToolExecutor::new(glide_uia::UiaEngine::start().unwrap(),None,glide_cursor::AppCatalog::default());
+    let mut agent=AgentHarness::new(ProviderEngine::new(),exec,TraceStore::new(),SteeringHub::new());
+    agent.offline_game=Some(mock.clone());
+    agent.preparer.store_snapshot(s);
+    let mut rx=agent.hub.subscribe();
+    let result=agent.run_with_events(SteerEvent::text_final("suggest a move",3),AppConfig::default(),None,None,&mut rx).await.unwrap();
+    assert!(result.success,"{}",result.summary);
+    assert_eq!(mock.provider.load(std::sync::atomic::Ordering::SeqCst),0);
+    assert_eq!(mock.moves.load(std::sync::atomic::Ordering::SeqCst),1);
+    assert!(mock.inputs.lock().is_empty());
 }

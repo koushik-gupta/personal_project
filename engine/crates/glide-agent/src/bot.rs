@@ -14,14 +14,18 @@ pub(crate) fn requested(goal: &str) -> bool {
     let g = goal.to_ascii_lowercase();
     let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
     let has = |w: &str| words.contains(&w);
-    // Navigation verbs ("go to play bot", "click play computer", "open chess.com")
-    // are UI navigation, not a request to start playing moves.
+    // Navigation / UI-button verbs ("go to play bot", "click play computer",
+    // "press a new bot and play the game", "open chess.com") are UI actions,
+    // not a request to start playing moves on the current board.
     let nav_verb = [
         "open", "go", "click", "select", "choose", "launch", "navigate", "visit",
+        "press", "tap", "hit", "push", "switch", "change",
     ]
     .iter()
     .any(|w| has(w));
-    if nav_verb && !has("checkmate") {
+    let new_setup = has("new")
+        && (has("bot") || has("game") || has("match") || has("opponent"));
+    if (nav_verb || new_setup) && !has("checkmate") {
         return false;
     }
     (has("checkmate")
@@ -1504,12 +1508,14 @@ impl Game {
         let mut pending = mv;
         let mut rescanned = false;
         let mut recovery = crate::games::Recovery::default();
+        let mut saw_terminal_own = false;
+        let mut last_snapshot: Option<UiSnapshot> = None;
         loop {
             self.guard()?;
             let verify = Instant::now();
             let elapsed = observed_own.unwrap_or(started).elapsed();
             let stalled = elapsed >= Duration::from_secs(8);
-            let s = if stalled || (!rescanned && elapsed > Duration::from_millis(1100)) {
+            let read_res = if stalled || (!rescanned && elapsed > Duration::from_millis(1100)) {
                 if stalled {
                     if recovery.take().is_err() {
                         tracing::error!(
@@ -1533,15 +1539,42 @@ impl Game {
                         "Reacquiring stalled chess position"
                     );
                 }
-                let fresh = observe_locked(uia, &self.cfg, self.hwnd, true, (!stalled).then_some(self.rect)).await?;
-                self.guard()?;
-                ensure!(binding(&fresh)? == self.binding && chess_board_rect(&fresh) == Some(self.rect),
-                    "recovery.binding_changed");
+                let fresh = observe_locked(uia, &self.cfg, self.hwnd, true, (!stalled).then_some(self.rect)).await;
                 rescanned = true;
-                fresh
+                fresh.and_then(|f| {
+                    ensure!(binding(&f)? == self.binding && chess_board_rect(&f) == Some(self.rect),
+                        "recovery.binding_changed");
+                    Ok(f)
+                })
             } else {
-                self.read(uia).await?
+                self.read(uia).await
             };
+            let s = match read_res {
+                Ok(s) => s,
+                Err(err) if saw_terminal_own && expected.status() != GameStatus::Ongoing => {
+                    let won = expected.status() == GameStatus::Won;
+                    if let Some(m) = mv {
+                        self.moves.push(self.label(m));
+                    }
+                    tracing::info!(
+                        plies = self.moves.len(),
+                        won,
+                        reason = %err,
+                        "Terminal move already observed before post-game UI transition"
+                    );
+                    return Ok((last_snapshot.unwrap_or_default(), Some(won)));
+                }
+                Err(err) => return Err(err),
+            };
+            self.guard()?;
+            last_snapshot = Some(s.clone());
+            if saw_terminal_own && expected.status() != GameStatus::Ongoing && is_chess_game_over(&s) {
+                let won = expected.status() == GameStatus::Won;
+                if let Some(m) = mv {
+                    self.moves.push(self.label(m));
+                }
+                return Ok((s, Some(won)));
+            }
             if let Some(piece) = promotion
                 && let Some((x, y)) = picker(&s, piece, self.rect)
             {
@@ -1552,6 +1585,9 @@ impl Game {
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
                 if let Some((candidate,frame))=self.visual_progress(&s,pending,&expected,stalled) {
+                    if candidate.0.status() != GameStatus::Ongoing && pending.is_some() {
+                        saw_terminal_own = true;
+                    }
                     // A transient animation cannot authorize a second move.
                     tokio::time::sleep(Duration::from_millis(55)).await;
                     self.guard()?;
@@ -2033,8 +2069,12 @@ mod safety {
 use crate::games::{Category,GameGate};
 #[test]fn navigation_is_separate_from_assistance(){
  let mut page=UiSnapshot::default();page.window.title="Chess.com".into();
- for cmd in ["close this tab","switch to YouTube","minimize Edge","go back","scroll down","switch tab","maximize","open https://example.org"]{
+ for cmd in ["close this tab","switch to YouTube","minimize Edge","go back","scroll down","switch tab","maximize","open https://example.org",
+  "Please press a new bot and play the game.","tap new bot","hit rematch","switch bot and play","play a new game","start a new bot"]{
  assert_eq!(route(cmd,Some(&page)),Route::Desktop,"{cmd}");
+ }
+ for cmd in ["play the chess game till you checkmate the opponent","play this bot","play chess"]{
+ assert_eq!(route(cmd,Some(&page)),Route::Board,"{cmd}");
  }
  for cmd in ["suggest a move","analyze this position","hint"]{
  assert_eq!(route(cmd,Some(&page)),Route::Hint,"{cmd}");

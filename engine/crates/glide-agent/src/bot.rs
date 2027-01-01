@@ -1420,9 +1420,18 @@ impl Game {
             let (candidate, count) = grid_replies(s, self.rect, expected, self.color, &grid);
             tracing::info!(occupancy_matches=count, occupied=grid.occupied.count_ones(), stalled,
                 "Chess occupancy fallback");
-            if let Some(mv) = candidate.filter(|_| own.is_none()) {
+            // Before our own move is checkpointed, allow a 2-ply reply only when
+            // both the piece occupancy grid AND the exact 64-square pixel delta
+            // agree on the same unique legal reply (prevents swallowing fast replies
+            // like 1.Nc3 e5 while still blocking dirty-frame premoves).
+            let dual_confirmed = |mv: Move| {
+                let mut next = expected.clone();
+                next.play_unchecked(mv);
+                changed_squares(&self.board, &next, self.color) == mask
+            };
+            if let Some(mv) = candidate.filter(|&mv| own.is_none() || dual_confirmed(mv)) {
                 tracing::info!(
-                    source = "occupancy",
+                    source = if own.is_none() { "occupancy" } else { "occupancy_exact_dual" },
                     reply = %display_san_move(expected, mv),
                     occupied = grid.occupied.count_ones(),
                     mask = format_args!("{mask:016x}"),

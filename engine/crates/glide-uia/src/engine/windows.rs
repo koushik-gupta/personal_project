@@ -106,7 +106,7 @@ impl Backend {
             let mut e = self
                 .automation
                 .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })?;
-            if keyboard {
+            let focus = if keyboard {
                 let focus = self.automation.GetFocusedElement()?;
                 let r = focus.CurrentBoundingRectangle()?;
                 anyhow::ensure!(
@@ -114,16 +114,22 @@ impl Backend {
                         && x < r.right
                         && r.top <= y
                         && y < r.bottom
-                        && !focus.CurrentIsPassword()?.as_bool()
-                        && self.automation.CompareElements(&e, &focus)?.as_bool(),
+                        && !focus.CurrentIsPassword()?.as_bool(),
                     "Cell lost keyboard focus"
                 );
-            }
+                Some(focus)
+            } else { None };
             let walker = self.automation.RawViewWalker()?;
+            // The hit element can be a glyph inside the focused cell or board.
+            // Require actual ancestry, never just overlapping screen rectangles.
+            let mut focused = !keyboard;
             for _ in 0..64 {
                 anyhow::ensure!(!e.CurrentIsPassword()?.as_bool(), "Protected target");
+                if let Some(focus) = &focus {
+                    focused |= self.automation.CompareElements(&e, focus)?.as_bool();
+                }
                 if url.starts_with("native://") && self.automation.CompareElements(doc,&e)?.as_bool() {
-                    anyhow::ensure!(GetForegroundWindow()==as_hwnd(hwnd)
+                    anyhow::ensure!(focused && GetForegroundWindow()==as_hwnd(hwnd)
                         && self.automation.CompareElements(doc,&self.automation.ElementFromHandle(as_hwnd(hwnd))?)?.as_bool(),
                         "Native game lost focus");
                     return Ok(());
@@ -131,10 +137,10 @@ impl Backend {
                 if e.CurrentControlType()? == UIA_DocumentControlTypeId {
                     let active = e.BuildUpdatedCache(&self.cache_req)?;
                     anyhow::ensure!(
-                        self.automation.CompareElements(doc, &e)?.as_bool()
+                        focused && self.automation.CompareElements(doc, &e)?.as_bool()
                             && !active.CachedIsOffscreen()?.as_bool()
                             && get_cached_string(&active, UIA_ValueValuePropertyId).as_deref()
-                                == Some(url)
+                                .unwrap_or_default() == url
                             && GetForegroundWindow() == as_hwnd(hwnd),
                         "Game target moved to another document"
                     );
@@ -344,7 +350,7 @@ impl Backend {
             anyhow::ensure!(
                 GetForegroundWindow() == hwnd
                     && !fresh.CachedIsOffscreen()?.as_bool()
-                    && get_cached_string(&fresh, UIA_ValueValuePropertyId) == nodes[0].value,
+                    && get_cached_string(&fresh, UIA_ValueValuePropertyId).filter(|url| !url.is_empty()) == nodes[0].value,
                 "Document changed during observation"
             );
             if let Some(regions)=acquired{self.game_regions=regions;}

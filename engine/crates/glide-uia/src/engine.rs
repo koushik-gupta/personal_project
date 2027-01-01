@@ -270,10 +270,7 @@ impl UiaEngine {
                 .send(UiaCommand::GameTarget {
                     hwnd: page.window.hwnd,
                     doc: doc.id.clone(),
-                    url: doc
-                        .value
-                        .clone()
-                        .ok_or_else(|| anyhow!("Missing document URL"))?,
+                    url: doc.value.clone().unwrap_or_default(),
                     point,
                     keyboard,
                     reply,
@@ -1011,38 +1008,35 @@ fn element_unavailable(err: &anyhow::Error) -> bool {
         .is_some_and(|e| e.code().0 as u32 == 0x80040201)
 }
 
-// Only discard peripheral controls when the focused playing surface is known.
-// Use the whole accessible grid, never just the selected cell.
+// Use the entire playing surface for privacy checks. Keyboard focus is
+// verified separately at dispatch and may be absent during observation.
 #[cfg(any(windows, test))]
-fn focused_game_bounds(nodes: &[UiNode]) -> Option<Rect> {
-    let mut focused = nodes.iter().filter(|n| n.has_focus);
-    let n = focused.next()?;
-    if focused.next().is_some() || n.is_protected || n.dialog_title.is_some()
-        || matches!(n.role.as_str(), "doc" | "win") {
-        return None;
-    }
-    let cell = |n: &UiNode| {
+fn game_bounds(nodes: &[UiNode]) -> Option<Rect> {
+    let mut cells = nodes.iter().filter(|n| {
         let name = n.name.to_ascii_lowercase();
         name.starts_with("row ") && name.contains("column")
-    };
-    let mut bounds = n.rect;
-    if cell(n) {
-        let mut count = 0;
-        for node in nodes.iter().filter(|node| cell(node)) {
+    });
+    if let Some(first) = cells.next() {
+        let mut bounds = first.rect;
+        if bounds.is_empty() { return None; }
+        let mut count = 1;
+        for n in cells {
+            if n.rect.is_empty() { return None; }
             count += 1;
-            if node.rect.is_empty() { return None; }
-            bounds.left = bounds.left.min(node.rect.left);
-            bounds.top = bounds.top.min(node.rect.top);
-            bounds.right = bounds.right.max(node.rect.right);
-            bounds.bottom = bounds.bottom.max(node.rect.bottom);
+            bounds.left = bounds.left.min(n.rect.left);
+            bounds.top = bounds.top.min(n.rect.top);
+            bounds.right = bounds.right.max(n.rect.right);
+            bounds.bottom = bounds.bottom.max(n.rect.bottom);
         }
         return (count == 81).then_some(bounds);
     }
-    if matches!(n.role.as_str(), "edit" | "btn") {
-        return None;
-    }
-    ((225..=2400).contains(&bounds.width()) && (bounds.width()-bounds.height()).abs() <= 20)
-        .then_some(bounds)
+    let mut surfaces = nodes.iter().filter(|n| {
+        !n.is_protected && n.dialog_title.is_none()
+            && !matches!(n.role.as_str(), "doc" | "win" | "btn" | "edit")
+            && n.rect.width() >= 225 && (n.rect.width()-n.rect.height()).abs() <= 20
+    });
+    let bounds = surfaces.next()?.rect;
+    surfaces.all(|n| n.rect == bounds).then_some(bounds)
 }
 
 // A document in a flat host snapshot needs real UIA ancestry before use.
@@ -1050,7 +1044,7 @@ fn focused_game_bounds(nodes: &[UiNode]) -> Option<Rect> {
 #[cfg(any(windows, test))]
 fn scope_game_nodes(window: &WindowInfo, nodes: &mut Vec<UiNode>) -> Result<bool> {
     let mut document = false;
-    let bounds = focused_game_bounds(nodes);
+    let bounds = game_bounds(nodes);
     let mut blocked = false;
     nodes.retain(|n| {
         let dialog = n.dialog_title.is_some();
@@ -1083,6 +1077,11 @@ fn game_scope_preserves_privacy_and_ignores_peripheral_chrome() {
     let password = UiNode { rect: outside, is_protected: true, ..Default::default() };
     let banner = UiNode { rect: outside, dialog_title: Some("banner".into()), ..Default::default() };
     let ad = UiNode { rect: outside, role: "doc".into(), ..Default::default() };
+    let mut unfocused = vec![UiNode {has_focus: false, ..board.clone()}, banner.clone()];
+    assert!(!scope_game_nodes(&window, &mut unfocused).unwrap());
+    assert_eq!(unfocused.len(), 1);
+    assert!(scope_game_nodes(&window, &mut vec![unfocused[0].clone(),
+        UiNode {rect: board.rect, ..password.clone()}]).is_err());
     let mut nodes = vec![board.clone(), ad.clone(), password.clone(), banner.clone()];
     assert!(!scope_game_nodes(&window, &mut nodes).unwrap());
     assert_eq!(nodes.len(), 1);
@@ -1112,11 +1111,11 @@ fn game_scope_uses_all_accessible_cells_even_when_focus_is_a_button() {
             ..Default::default()
         }
     }).collect::<Vec<_>>();
-    assert_eq!(focused_game_bounds(&nodes).unwrap().right, 360);
+    assert_eq!(game_bounds(&nodes).unwrap().right, 360);
     nodes.push(UiNode {
         is_protected: true, rect: nodes[80].rect, ..Default::default()
     });
     assert!(scope_game_nodes(&WindowInfo::default(), &mut nodes).is_err());
     nodes.pop();
-    assert!(focused_game_bounds(&nodes).is_none());
+    assert!(game_bounds(&nodes).is_none());
 }

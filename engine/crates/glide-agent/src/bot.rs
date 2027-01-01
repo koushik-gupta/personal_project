@@ -892,6 +892,33 @@ pub(crate) fn is_computer_route(s: Option<&UiSnapshot>) -> bool {
     })
 }
 
+/// True only when the active foreground document URL is a live human/online chess game
+/// (`/game/live`, `/game/daily`, `/play/online`, or any `lichess.org` page).
+pub(crate) fn is_live_human_chess_page(s: Option<&UiSnapshot>) -> bool {
+    let Some(s) = s else {
+        return false;
+    };
+    s.nodes.iter().any(|n| {
+        if n.role != "doc" {
+            return false;
+        }
+        let Some(url) = n.value.as_deref() else {
+            return false;
+        };
+        let u = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        u.contains("lichess.org")
+            || u.contains("/game/live")
+            || u.contains("/game/daily")
+            || u.contains("/play/online")
+            || u.ends_with("/live")
+    })
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Route {
     Board,

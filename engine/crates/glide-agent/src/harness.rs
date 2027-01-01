@@ -1190,10 +1190,10 @@ impl AgentHarness {
                             bot_game = Some(game)
                         }
                         Err(e) => {
-                            // If the page is a verified computer/bot route, log why the fast local
-                            // engine couldn't attach and fall through to the normal agent (like `main`)
-                            // instead of hard-blocking the game.
-                            if crate::bot::is_computer_route(last_snap.as_ref()) {
+                            // Never hard-block non-human-game windows (e.g. terminal/IDE before switching
+                            // to Edge, or Chess.com `/play/computer` bot routes). Log why the fast local
+                            // engine couldn't attach and fall through to the normal agent.
+                            if !crate::bot::is_live_human_chess_page(last_snap.as_ref()) {
                                 tracing::warn!(
                                     game_mode = "computer_chess",
                                     local_eligible = false,
@@ -2419,16 +2419,15 @@ impl AgentHarness {
                 }
             }
 
-            // A failed/uncertain game must never cross the provider boundary,
-            // except verified computer/bot pages where the fast local engine
-            // fell back cleanly to the normal agent (matching `main`).
+            // Block live human chess games at the provider boundary; allow everything else
+            // (including verified bot games and non-browser windows that haven't switched yet).
             match crate::bot::route(&input.text, last_snap.as_ref()) {
                 crate::bot::Route::Ignore => {
                     final_summary.clear();
                     break;
                 }
                 crate::bot::Route::Desktop => {}
-                crate::bot::Route::Board if crate::bot::is_computer_route(last_snap.as_ref()) => {}
+                _ if !crate::bot::is_live_human_chess_page(last_snap.as_ref()) => {}
                 _ => {
                     final_summary = "Chess assistance requires a verified computer opponent.".into();
                     break;

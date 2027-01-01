@@ -1617,11 +1617,19 @@ impl Game {
         let mut recovery = crate::games::Recovery::default();
         let mut saw_terminal_own = false;
         let mut last_snapshot: Option<UiSnapshot> = None;
+        let mut unmatched_since: Option<Instant> = None;
         loop {
             self.guard()?;
             let verify = Instant::now();
             let elapsed = observed_own.unwrap_or(started).elapsed();
-            let stalled = elapsed >= Duration::from_secs(8);
+            // Never time out while the opponent is simply thinking on an unchanged board.
+            // Only stall if our own move failed to register (`pending.is_some()`) or an
+            // unmatched board change persists for 8 seconds.
+            let stalled = if pending.is_some() {
+                elapsed >= Duration::from_secs(8)
+            } else {
+                unmatched_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+            };
             let read_res = if stalled || (!rescanned && elapsed > Duration::from_millis(1100)) {
                 if stalled {
                     if recovery.take().is_err() {
@@ -1748,6 +1756,7 @@ impl Game {
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
                 if let Some((candidate,frame))=self.visual_progress(&s,pending,&expected,stalled) {
+                    unmatched_since = None;
                     if candidate.0.status() != GameStatus::Ongoing
                         && candidate.0.hash() == expected.hash()
                         && pending.is_some()
@@ -1765,6 +1774,17 @@ impl Game {
                         progress = Some(candidate);
                     } else {
                         tracing::info!("Chess candidate changed during verification");
+                    }
+                } else if pending.is_none() {
+                    let changed = self
+                        .baseline
+                        .as_ref()
+                        .zip(BoardFrame::capture(&s, self.rect))
+                        .is_some_and(|(base, now)| base.changes(&now) != 0);
+                    if changed {
+                        unmatched_since.get_or_insert_with(Instant::now);
+                    } else {
+                        unmatched_since = None;
                     }
                 }
             }

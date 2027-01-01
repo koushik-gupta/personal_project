@@ -1838,7 +1838,6 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx, &input) => {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -1999,7 +1998,6 @@ impl AgentHarness {
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -3638,7 +3636,6 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                #[cfg(target_os = "linux")]
                                 let unchanged_end = {
                                     let was_final = input.is_final;
                                     let end = consume_unchanged_end(&mut input, &ev);
@@ -3647,8 +3644,6 @@ impl AgentHarness {
                                     }
                                     end
                                 };
-                                #[cfg(not(target_os = "linux"))]
-                                let unchanged_end = false;
                                 let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -4682,7 +4677,6 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                #[cfg(target_os = "linux")]
                                 if consume_unchanged_end(&mut input, &ev) {
                                     continue;
                                 }
@@ -5208,7 +5202,6 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
-                                        #[cfg(target_os = "linux")]
                                         if consume_unchanged_end(&mut input, &ev) {
                                             continue;
                                         }
@@ -5912,14 +5905,7 @@ impl AgentHarness {
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
                 // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
-                #[cfg(target_os = "linux")]
                 if consume_unchanged_end(input, ev) {
-                    return;
-                }
-                #[cfg(not(target_os = "linux"))]
-                if is_unchanged_end(ev) {
-                    input.is_final = true;
-                    input.revision = ev.revision.max(input.revision);
                     return;
                 }
                 // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
@@ -6002,7 +5988,6 @@ fn confirms_partial(input: &SteerEvent, ev: &SteerEvent) -> bool {
 // ASR sends an explicit end even if the last partial was already exact. Keep
 // the accumulated goal (which may contain earlier clauses) and only seal it.
 // Ignore late confirmations for a different utterance.
-#[cfg(target_os = "linux")]
 fn consume_unchanged_end(input: &mut SteerEvent, ev: &SteerEvent) -> bool {
     if !is_unchanged_end(ev) {
         return false;
@@ -6021,7 +6006,7 @@ async fn next_user_intent(
     loop {
         match rx.recv().await {
             Ok(ev) if ev.is_user_intent() => {
-                if cfg!(target_os = "linux") && is_unchanged_end(&ev) && !confirms_partial(input, &ev) {
+                if is_unchanged_end(&ev) && !confirms_partial(input, &ev) {
                     continue;
                 }
                 return Some(ev);
@@ -7373,7 +7358,6 @@ mod tests {
         assert_eq!(super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"), "Can you draw a car like a Lamborghini");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn unchanged_speech_seals_only_its_own_partial_without_replacing_the_goal() {
         let mut input = SteerEvent::voice_partial("Draw a house. And add a window", "And add a window", 7)

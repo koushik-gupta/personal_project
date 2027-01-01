@@ -5,6 +5,7 @@ mod package;
 mod art;
 mod confirm;
 mod connect;
+mod glide_ui;
 mod install;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod tts;
@@ -425,8 +426,8 @@ fn apply_streamlined_defaults(cfg: &mut AppConfig) {
     cfg.pointer_independent_mode = false;
     // Stream validated actions as tokens arrive.
     cfg.streaming_execution = true;
-    // Avoid blocking confirmation popups; emergency Stop remains active.
-    cfg.confirm_dialog_enabled = false;
+    // Targeted safety confirmation right inside the GLIDE glass drawer (only send/post/delete trigger it).
+    cfg.confirm_dialog_enabled = true;
     // Single speech input pipeline in hold-to-talk mode (default chord: Alt+Shift+Space).
     cfg.voice.enabled = true;
     cfg.voice.always_listening = false;
@@ -484,32 +485,13 @@ fn run_gui(rt: tokio::runtime::Runtime, _start_in_background: bool) -> Result<()
         .with_early_navigation(glide_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     let confirm_cfg = Arc::clone(&cfg);
-    let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
         .with_confirm_handler(move |action, target, detail| {
-            // Respect live config toggle even if flipped mid-run via "Bypass all"
             if !confirm_cfg.read().confirm_dialog_enabled {
                 return true;
             }
-            match confirm::request_human_confirmation_live(
-                &confirm::ConfirmRequest {
-                    action: action.to_string(),
-                    target: target.to_string(),
-                    detail: detail.to_string(),
-                },
-                Some(confirm_voice.clone()),
-                Some(confirm_hub.clone()),
-            ) {
-                confirm::ConfirmOutcome::Approved => true,
-                confirm::ConfirmOutcome::BypassAll => {
-                    let mut c = confirm_cfg.write();
-                    c.confirm_dialog_enabled = false;
-                    let _ = c.save();
-                    true
-                }
-                confirm::ConfirmOutcome::Denied => false,
-            }
+            glide_ui::request_confirm(action, target, detail, &confirm_hub)
         });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
@@ -680,23 +662,20 @@ fn run_gui(rt: tokio::runtime::Runtime, _start_in_background: bool) -> Result<()
         }
     });
 
-    // Keep Dynamic Notch active temporarily for live visual status during testing.
-    // Companion/Settings window, app_control, and auto-updater remain disconnected (not deleted).
-    let open_companion = Arc::new(AtomicBool::new(false));
+    // Live GLIDE two-view floating liquid-glass UI (replaces BUADive Dynamic Notch).
+    // notch.rs, companion.rs, app_control.rs, and updates.rs remain intact (disconnected, not deleted).
     let quit = Arc::new(AtomicBool::new(false));
-    let notch_shared = Arc::new(notch::NotchShared {
+    glide_ui::spawn(Arc::new(glide_ui::GlideUiShared {
         harness: harness.clone(),
         voice: voice.clone(),
         hub: hub.clone(),
         config: Arc::clone(&cfg),
-        open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
-    });
-    notch::spawn_dynamic_notch(notch_shared)?;
+    }))?;
     let _ = &new_session_signal;
     let active_cfg = cfg.read().clone();
     println!(
-        "[glide-engine] ready (notch ON) | provider={:?} | model={} | free_mouse={} | hold_to_talk={} ({}) | speech_model={}",
+        "[glide] ready (liquid-glass UI ON) | provider={:?} | model={} | free_mouse={} | hold_to_talk={} ({}) | speech_model={}",
         active_cfg.provider,
         active_cfg.model,
         !active_cfg.pointer_independent_mode,
@@ -704,7 +683,7 @@ fn run_gui(rt: tokio::runtime::Runtime, _start_in_background: bool) -> Result<()
         active_cfg.hotkeys.toggle_notch,
         active_cfg.voice.stt_model_path
     );
-    println!("[glide-engine] Press Ctrl+C (or Quit from tray) to stop.");
+    println!("[glide] Hold Alt+Shift+Space to talk · Click header to expand · Press Ctrl+C here to stop.");
 
     let harness_shutdown = harness.clone();
     let quit_wait = Arc::clone(&quit);
@@ -722,7 +701,7 @@ fn run_gui(rt: tokio::runtime::Runtime, _start_in_background: bool) -> Result<()
     });
     tracing::info!("Streamlined engine stopped; running shutdown");
 
-    notch::release_shortcut();
+    glide_ui::shutdown();
     instance.release();
     voice.shutdown();
     let _ = rt.block_on(async {

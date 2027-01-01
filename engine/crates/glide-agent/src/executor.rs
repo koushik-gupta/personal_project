@@ -988,16 +988,7 @@ impl ToolExecutor {
                         if let Some((pt, _ms, _zoomed)) = ground_visual_foveated(vis_desc, win_rect).await {
                             explicit_xy = Some(pt);
                             if let Some(snap) = last_snap {
-                                matched_node = snap
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| {
-                                        n.is_enabled
-                                            && !n.is_protected
-                                            && n.is_interactive()
-                                            && n.rect.contains_point(pt.0, pt.1)
-                                    })
-                                    .min_by_key(|n| n.rect.area());
+                                matched_node = visual_control_at(&snap.nodes, pt)?;
                             }
                         }
                     }
@@ -5470,6 +5461,43 @@ fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
     // Center point: exact 448x448 tile around center
     let mid = compute_foveated_crop((2880, -540), mon, 448);
     assert_eq!(mid, (2656, -764, 3104, -316));
+}
+
+// A scrollable document is interactive in UIA, but its center is unrelated
+// to the point located by vision. Preserve that point on custom surfaces.
+fn visual_control_at(nodes: &[UiNode], pt: (i32, i32)) -> Result<Option<&UiNode>> {
+    let mut hit = None;
+    for node in nodes.iter().filter(|n| n.rect.contains_point(pt.0, pt.1)) {
+        anyhow::ensure!(!node.is_protected, "Protected visual target");
+        if !node.is_interactive() || matches!(node.role.as_str(), "doc" | "pane" | "window" | "group") {
+            continue;
+        }
+        if hit.is_none_or(|prev: &UiNode| node.rect.area() < prev.rect.area()) {
+            hit = Some(node);
+        }
+    }
+    anyhow::ensure!(hit.is_none_or(|n| n.is_enabled), "Disabled visual target");
+    Ok(hit)
+}
+
+#[test]
+fn visual_points_do_not_snap_to_page_centers() {
+    let mut nodes = vec![UiNode {
+        role: "doc".into(), actions: vec![glide_uia::UiAction::Scroll], is_enabled: true,
+        rect: glide_uia::Rect { left: 0, top: 0, right: 800, bottom: 600 },
+        ..Default::default()
+    }];
+    assert!(visual_control_at(&nodes, (30, 40)).unwrap().is_none());
+    nodes.push(UiNode {
+        role: "btn".into(), is_enabled: true,
+        rect: glide_uia::Rect { left: 20, top: 30, right: 60, bottom: 50 },
+        ..Default::default()
+    });
+    assert_eq!(visual_control_at(&nodes, (30, 40)).unwrap().unwrap().role, "btn");
+    nodes[1].is_enabled = false;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+    nodes[1].is_protected = true;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
 }
 
 #[cfg(any(windows, target_os = "linux"))]

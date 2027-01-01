@@ -363,6 +363,7 @@ fn glide_reaches_target_before_pulse_and_fades_even_without_hide() {
 }
 
 /// The hot spot stays at the center of the overlay even during a press or a turn.
+/// Styled to match GLIDE's monochrome liquid-glass + mint (#a4e5bf) identity.
 fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
     let mut frame = Pixmap::new((TIP * 2) as u32, (TIP * 2) as u32)?;
     let (x, y) = (TIP as f32, TIP as f32);
@@ -371,7 +372,8 @@ fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
         let radius = 5. + 29. * (1. - (1. - pulse).powi(2));
         let circle = PathBuilder::from_circle(x, y, radius)?;
         let fade = (1. - pulse).powi(2);
-        paint.set_color_rgba8(70, 130, 255, (75. * fade) as u8);
+        // Soft GLIDE mint click ripple
+        paint.set_color_rgba8(164, 229, 191, (68. * fade) as u8);
         frame.fill_path(
             &circle,
             &paint,
@@ -379,7 +381,7 @@ fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
             Transform::identity(),
             None,
         );
-        for (width, color) in [(4., (40, 90, 220, 125.)), (1.9, (176, 215, 255, 255.))] {
+        for (width, color) in [(3.6, (9, 28, 29, 95.)), (1.8, (164, 229, 191, 245.))] {
             paint.set_color_rgba8(color.0, color.1, color.2, (color.3 * fade) as u8);
             frame.stroke_path(
                 &circle,
@@ -394,55 +396,80 @@ fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
         }
     }
 
-    // Rounded BUA silhouette, tilted very slightly into the direction of travel.
+    // Sleek folded GLIDE glider pointer, tilted gently into the direction of travel.
     let mut body = PathBuilder::new();
     body.move_to(0., 0.);
-    body.cubic_to(-1.8, -1.2, -3., -0.3, -5., 1.4);
-    body.line_to(-21., 15.4);
-    body.cubic_to(-23.1, 17.3, -22., 19.7, -19., 19.5);
-    body.line_to(-11.8, 19.);
-    body.quad_to(-10.4, 18.9, -9.7, 20.2);
-    body.line_to(-6., 27.2);
-    body.cubic_to(-4.8, 29.7, -2., 29.3, -1.6, 26.4);
-    body.line_to(0.9, 3.);
-    body.quad_to(1.1, 0.8, 0., 0.);
+    body.cubic_to(-2.0, -1.0, -3.5, 0.2, -5.8, 2.0);
+    body.line_to(-22., 15.2);
+    body.cubic_to(-23.8, 16.8, -22.8, 19.2, -19.8, 19.0);
+    body.line_to(-11.4, 18.4);
+    body.quad_to(-9.8, 18.3, -9.1, 19.7);
+    body.line_to(-5.4, 26.8);
+    body.cubic_to(-4.2, 29.0, -1.7, 28.6, -1.3, 25.8);
+    body.line_to(0.9, 3.0);
+    body.quad_to(1.0, 0.8, 0., 0.);
     let path = body.finish()?;
     let press = (pulse * 2.6).min(1.) * std::f32::consts::PI;
     let scale = 1. - 0.13 * press.sin();
     let angle = (velocity.0 * 0.035).clamp(-0.16, 0.16);
     let (s, c) = angle.sin_cos();
     let pose = Transform::from_row(scale * c, scale * s, -scale * s, scale * c, x, y);
-    // The fill covers the inner half of the stroke, leaving a fine edge on light surfaces.
-    paint.set_color_rgba8(0, 0, 0, 144);
+
+    // Crisp dark rim so the white glass pointer stays legible over light and dark apps.
+    paint.set_color_rgba8(9, 20, 29, 190);
     frame.stroke_path(
         &path,
         &paint,
         &Stroke {
-            width: 1.5,
+            width: 2.0,
+            line_join: tiny_skia::LineJoin::Round,
             ..Default::default()
         },
         pose,
         None,
     );
+
+    // Warm off-white GLIDE shell with subtle mist/mint sheen.
     paint.shader = tiny_skia::LinearGradient::new(
-        tiny_skia::Point::from_xy(-4., 0.),
-        tiny_skia::Point::from_xy(-8., 28.),
+        tiny_skia::Point::from_xy(-2., 0.),
+        tiny_skia::Point::from_xy(-14., 26.),
         vec![
-            tiny_skia::GradientStop::new(0., Color::from_rgba8(159, 202, 255, 255)),
-            tiny_skia::GradientStop::new(0.55, Color::from_rgba8(70, 132, 255, 255)),
-            tiny_skia::GradientStop::new(1., Color::from_rgba8(52, 91, 244, 255)),
+            tiny_skia::GradientStop::new(0., Color::from_rgba8(250, 250, 247, 255)),
+            tiny_skia::GradientStop::new(0.62, Color::from_rgba8(232, 242, 239, 255)),
+            tiny_skia::GradientStop::new(1., Color::from_rgba8(164, 229, 191, 255)),
         ],
         tiny_skia::SpreadMode::Pad,
         Transform::identity(),
     )?;
     frame.fill_path(&path, &paint, FillRule::Winding, pose, None);
-    paint.set_color_rgba8(9, 18, 40, 250);
-    for x in [-7.1, -3.55] {
+
+    // Subtle fold crease tucked neatly below the eyes toward the notch (never crosses the face).
+    paint.shader = tiny_skia::Shader::SolidColor(Color::from_rgba8(112, 117, 118, 95));
+    let mut fold = PathBuilder::new();
+    fold.move_to(-6.2, 13.8);
+    fold.line_to(-9.5, 18.2);
+    if let Some(fp) = fold.finish() {
+        frame.stroke_path(
+            &fp,
+            &paint,
+            &Stroke {
+                width: 1.0,
+                line_cap: tiny_skia::LineCap::Round,
+                ..Default::default()
+            },
+            pose,
+            None,
+        );
+    }
+
+    // Signature tiny rounded GLIDE pill eyes.
+    paint.shader = tiny_skia::Shader::SolidColor(Color::from_rgba8(18, 20, 22, 250));
+    for ex in [-8.0, -4.0] {
         let mut eye = PathBuilder::new();
-        eye.move_to(x, 8.4);
-        eye.line_to(x, 10.8);
+        eye.move_to(ex, 8.6);
+        eye.line_to(ex, 11.4);
         let stroke = Stroke {
-            width: 2.15,
+            width: 2.2,
             line_cap: tiny_skia::LineCap::Round,
             ..Default::default()
         };

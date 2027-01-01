@@ -128,15 +128,14 @@ fn binding(s: &UiSnapshot) -> Result<Binding> {
 fn computer(s: &UiSnapshot) -> bool {
     binding(s).is_ok()
 }
-fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
-    let color = side(s).context("No player orientation")?;
+fn coord_matches(s: &UiSnapshot, r: Rect, color: Color) -> bool {
     let (file, rank) = if color == Color::White {
         ("a", "1")
     } else {
         ("h", "8")
     };
-    ensure!(
-        s.nodes.iter().any(|n| n.role == "text"
+    s.nodes.iter().any(|n| {
+        n.role == "text"
             && r.contains_point(n.rect.center().0, n.rect.center().1)
             && ((n.name == file
                 && n.rect.left < r.left + r.width() / 8
@@ -144,9 +143,27 @@ fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
                 || (n.name == rank
                     && n.rect.bottom > r.bottom - r.height() / 8
                     && (n.rect.left < r.left + r.width() / 8
-                        || n.rect.right > r.right - r.width() / 8)))),
-        "Board coordinates do not confirm orientation"
-    );
+                        || n.rect.right > r.right - r.width() / 8)))
+    })
+}
+fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
+    let color = if let Some(link_color) = side(s) {
+        ensure!(
+            coord_matches(s, r, link_color),
+            "Board coordinates do not confirm orientation"
+        );
+        link_color
+    } else {
+        // Edge `/game/computer/...` may omit the Explorer color link.
+        // Require unambiguous corner coordinates (never accept both or neither).
+        let white = coord_matches(s, r, Color::White);
+        let black = coord_matches(s, r, Color::Black);
+        match (white, black) {
+            (true, false) => Color::White,
+            (false, true) => Color::Black,
+            _ => anyhow::bail!("No unambiguous player orientation"),
+        }
+    };
     ensure!(
         s.nodes.iter().any(|n| n.role == "img"
             && n.name.starts_with("Avatar")
@@ -769,6 +786,30 @@ pub(crate) enum Route {
     Deny,
     Desktop,
 }
+fn is_browser_or_window_command(words: &[&str]) -> bool {
+    let has = |w: &str| words.contains(&w);
+    // Reject any chess-action or advice word even if combined with a browser verb.
+    let chess_action = [
+        "play", "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate",
+        "click", "drag", "castle", "promote", "capture", "take", "blunder", "eval", "evaluate",
+        "engine", "stockfish", "best", "winning", "next", "reply", "respond", "answer",
+    ]
+    .iter()
+    .any(|w| has(w));
+    if chess_action {
+        return false;
+    }
+    let window_or_tab = (has("tab") && (has("close") || has("switch") || has("new") || has("open")))
+        || has("minimize")
+        || has("maximize")
+        || has("restore")
+        || has("refresh")
+        || has("reload")
+        || (has("go") && (has("back") || has("forward")))
+        || (has("switch") && has("to"))
+        || (has("close") && (has("window") || has("edge") || has("chrome") || has("browser")));
+    window_or_tab && !words.contains(&"chess") && !words.contains(&"lichess")
+}
 pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let g = goal.to_ascii_lowercase();
     let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
@@ -781,6 +822,9 @@ pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     });
     if requested(goal) {
         return Route::Board;
+    }
+    if page && is_browser_or_window_command(&words) {
+        return Route::Desktop;
     }
     if page || words.contains(&"chess") || g.contains("lichess") || g.contains("checkmate") {
         return Route::Deny;
@@ -892,6 +936,65 @@ mod safety {
         }
         assert_eq!((moves, cloud), (0, 0));
         assert!(requested("play chess"));
+    }
+
+    #[test]
+    fn browser_commands_allowed_on_chess_pages_without_allowing_moves() {
+        let live = page("https://www.chess.com/game/live/12345");
+        for goal in [
+            "close this tab",
+            "switch to YouTube",
+            "minimize Edge",
+            "maximize window",
+            "go back",
+            "refresh",
+            "new tab",
+        ] {
+            assert_eq!(route(goal, Some(&live)), Route::Desktop, "goal={goal}");
+        }
+        for goal in [
+            "close tab and suggest a move",
+            "switch to best move",
+            "what should I play",
+            "analyze this position",
+            "click e4",
+            "hint",
+            "play chess",
+        ] {
+            assert_ne!(route(goal, Some(&live)), Route::Desktop, "goal={goal}");
+        }
+    }
+
+    #[test]
+    fn verified_side_falls_back_to_unambiguous_board_coords() {
+        let r = Rect { left: 200, top: 120, right: 680, bottom: 600 };
+        let mut s = page("https://www.chess.com/game/computer/42");
+        s.nodes.push(UiNode {
+            role: "img".into(),
+            name: "Avatar me".into(),
+            rect: Rect { left: 210, top: 610, right: 245, bottom: 650 },
+            ..Default::default()
+        });
+        // Neither white nor black coordinates -> rejected.
+        assert!(verified_side(&s, r).is_err());
+
+        // Add White corner coordinate `a` -> accepted without Explorer link.
+        s.nodes.push(UiNode {
+            role: "text".into(),
+            name: "a".into(),
+            rect: Rect { left: 205, top: 580, right: 220, bottom: 595 },
+            ..Default::default()
+        });
+        assert_eq!(verified_side(&s, r).unwrap(), Color::White);
+
+        // Conflicting Explorer link saying black -> rejected!
+        s.nodes.push(UiNode {
+            role: "link".into(),
+            name: "Explorer".into(),
+            value: Some("https://www.chess.com/analysis/explorer?color=black".into()),
+            ..Default::default()
+        });
+        assert!(verified_side(&s, r).is_err());
     }
 }
 

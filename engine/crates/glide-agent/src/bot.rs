@@ -10,34 +10,84 @@ use cozy_chess::{
 use glide_uia::{Rect, UiSnapshot};
 use std::time::{Duration, Instant};
 
+/// Typed startup errors so harness.rs hard-blocks on PolicyDenied
+/// and falls through to the desktop planner on NotReady UI states.
+#[derive(Debug)]
+pub(crate) enum BoardStartError {
+    #[allow(dead_code)]
+    PolicyDenied(String),
+    NotReady(String),
+}
+
+impl std::fmt::Display for BoardStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PolicyDenied(msg) | Self::NotReady(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BoardStartError {}
+
+/// Ported from BUADive `linux_gameplay::eligible`.
+pub(crate) fn has_blocking_modal_or_dialog(s: &UiSnapshot) -> bool {
+    s.nodes.iter().any(|n| {
+        n.dialog_title.is_some()
+            || n.layer.is_some()
+            || (n.has_focus
+                && (n.is_protected
+                    || matches!(n.role.as_str(), "edit" | "combo" | "password")))
+    })
+}
+
+/// True only when a verified chess board is active and unobstructed.
+pub(crate) fn board_playable(s: &UiSnapshot) -> bool {
+    binding(s).is_ok()
+        && active(s)
+        && !has_blocking_modal_or_dialog(s)
+        && chess_board_rect(s).is_some()
+}
+
+/// Checks if the utterance directly references a visible clickable UIA control
+/// (e.g., "New Bot", "Rematch", "Play Bots") without any hardcoded verb list.
+fn targets_visible_control(goal: &str, s: &UiSnapshot) -> bool {
+    let g = goal.to_ascii_lowercase();
+    s.nodes.iter().any(|n| {
+        if !n.is_enabled || n.rect.is_empty() {
+            return false;
+        }
+        if !matches!(n.role.as_str(), "btn" | "button" | "link" | "menuitem" | "tab") {
+            return false;
+        }
+        let label = n.name.trim().to_ascii_lowercase();
+        let word_count = label.split_whitespace().count();
+        label.len() >= 5 && word_count <= 4 && g.contains(&label)
+    })
+}
+
+/// Pure domain intent check (no hardcoded UI-button verb lists or site words).
 pub(crate) fn requested(goal: &str) -> bool {
     let g = goal.to_ascii_lowercase();
-    let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
+    let words = g
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
     let has = |w: &str| words.contains(&w);
-    // Navigation / UI-button verbs ("go to play bot", "click play computer",
-    // "press a new bot and play the game", "open chess.com") are UI actions,
-    // not a request to start playing moves on the current board.
-    let nav_verb = [
-        "open", "go", "click", "select", "choose", "launch", "navigate", "visit",
-        "press", "tap", "hit", "push", "switch", "change",
-    ]
-    .iter()
-    .any(|w| has(w));
-    let new_setup = has("new")
-        && (has("bot") || has("game") || has("match") || has("opponent"));
-    if (nav_verb || new_setup) && !has("checkmate") {
-        return false;
-    }
-    (has("checkmate")
-        || ((has("play") || has("continue") || has("start")) && has("chess"))
-        || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer"))))
-        && ![
-            "not", "don", "dont", "stop", "avoid", "explain", "show", "how", "if", "suggest",
-            "hint", "analyze", "analyse", "resign", "rematch", "instead", "only", "before",
-            "after", "without", "then",
+    if g.trim_end().ends_with('?')
+        || [
+            "not", "don", "dont", "stop", "avoid", "explain", "how", "hint", "suggest",
+            "analyze", "analyse", "resign", "rematch",
         ]
         .iter()
         .any(|w| has(w))
+    {
+        return false;
+    }
+    has("checkmate")
+        || ((has("play") || has("continue") || has("start")) && has("chess"))
+        || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer")))
+        || has("play")
+        || has("continue")
 }
 
 use crate::search::{Ponder, Search, draw as drawn};
@@ -738,7 +788,14 @@ async fn observe_locked(
             use glide_cursor::{capture_raw_bgra_frame,ScreenResolution,ScreenshotScope};
             let f=capture_raw_bgra_frame(ScreenResolution::P720,ScreenshotScope::Window)?;
             let (x,y,size)=checkerboard(&f.bgra,f.width as usize,f.height as usize)
-                .context("Show the entire 8 by 8 board in the foreground")?;
+                .ok_or_else(|| {
+                    let msg = "Show the entire 8 by 8 board in the foreground".to_string();
+                    if has_blocking_modal_or_dialog(&s) || is_chess_game_over(&s) {
+                        anyhow::Error::new(BoardStartError::NotReady(msg))
+                    } else {
+                        anyhow::anyhow!(msg)
+                    }
+                })?;
             let sx=|x:usize|f.orig_left+x as i32*f.orig_width/f.width as i32;
             let sy=|y:usize|f.orig_top+y as i32*f.orig_height/f.height as i32;
             let coarse = Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)};
@@ -1549,31 +1606,64 @@ impl Game {
             } else {
                 self.read(uia).await
             };
+            let is_transition_err = |err: &anyhow::Error| {
+                let msg = err.to_string();
+                msg.contains("document changed") || msg.contains("binding_changed")
+            };
             let s = match read_res {
                 Ok(s) => s,
-                Err(err) if saw_terminal_own && expected.status() != GameStatus::Ongoing => {
+                Err(err) => {
+                    // Always verify focus, pause, and cancellation FIRST.
+                    self.guard()?;
+                    if is_transition_err(&err) {
+                        let fresh_over = observe_locked(uia, &self.cfg, self.hwnd, false, None)
+                            .await
+                            .ok()
+                            .filter(|snap| is_chess_game_over(snap));
+                        // Own terminal move (observed visually OR fast <100ms modal).
+                        if expected.status() != GameStatus::Ongoing
+                            && (saw_terminal_own || fresh_over.is_some())
+                        {
+                            let won = expected.status() == GameStatus::Won;
+                            if let Some(m) = mv {
+                                self.moves.push(self.label(m));
+                            }
+                            self.board = expected;
+                            tracing::info!(
+                                plies = self.moves.len(),
+                                won,
+                                fast_modal = !saw_terminal_own,
+                                reason = %err,
+                                "Finalized terminal move across post-game UI transition"
+                            );
+                            return Ok((fresh_over.or(last_snapshot).unwrap_or_default(), Some(won)));
+                        }
+                        // Opponent-side mate, draw, resign, or timeout modal altered DOM.
+                        if let Some(over_snap) = fresh_over {
+                            tracing::info!(
+                                plies = self.moves.len(),
+                                reason = %err,
+                                "Game-over modal detected after opponent/external transition"
+                            );
+                            return Ok((over_snap, Some(false)));
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            self.guard()?;
+            last_snapshot = Some(s.clone());
+            // Handle game-over modals observed directly on a valid UIA read (both own & opponent).
+            if is_chess_game_over(&s) {
+                if expected.status() != GameStatus::Ongoing && pending.is_some() {
                     let won = expected.status() == GameStatus::Won;
                     if let Some(m) = mv {
                         self.moves.push(self.label(m));
                     }
-                    tracing::info!(
-                        plies = self.moves.len(),
-                        won,
-                        reason = %err,
-                        "Terminal move already observed before post-game UI transition"
-                    );
-                    return Ok((last_snapshot.unwrap_or_default(), Some(won)));
+                    self.board = expected;
+                    return Ok((s, Some(won)));
                 }
-                Err(err) => return Err(err),
-            };
-            self.guard()?;
-            last_snapshot = Some(s.clone());
-            if saw_terminal_own && expected.status() != GameStatus::Ongoing && is_chess_game_over(&s) {
-                let won = expected.status() == GameStatus::Won;
-                if let Some(m) = mv {
-                    self.moves.push(self.label(m));
-                }
-                return Ok((s, Some(won)));
+                return Ok((s, Some(false)));
             }
             if let Some(piece) = promotion
                 && let Some((x, y)) = picker(&s, piece, self.rect)
@@ -1585,7 +1675,10 @@ impl Game {
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
                 if let Some((candidate,frame))=self.visual_progress(&s,pending,&expected,stalled) {
-                    if candidate.0.status() != GameStatus::Ongoing && pending.is_some() {
+                    if candidate.0.status() != GameStatus::Ongoing
+                        && candidate.0.hash() == expected.hash()
+                        && pending.is_some()
+                    {
                         saw_terminal_own = true;
                     }
                     // A transient animation cannot authorize a second move.
@@ -1936,25 +2029,49 @@ fn sudoku_intent(words: &[&str], page: Option<&UiSnapshot>) -> bool {
 
 pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let g = goal.to_ascii_lowercase();
-    let words = g.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    let words = g
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let has = |w: &str| words.contains(&w);
+    // 1. Preserve Sudoku routing untouched.
+    if sudoku_intent(&words, s) {
+        return Route::Puzzle;
+    }
     let page = s.is_some_and(chess_surface);
     if page && navigation(goal).is_some() {
         return Route::Desktop;
     }
-    let has = |w: &str| words.contains(&w);
-    let intent=words.iter().copied().filter(|w|!matches!(*w,"please"|"uh"|"glide"|"hey")).collect::<Vec<_>>();
-    let board_command = page && matches!(intent.as_slice(),
-        ["play"] | ["play","now"] | ["start","playing"] | ["play","it"] | ["play","for","me"] | ["play","this","game"] | ["play","the","game"] |
-        ["continue","playing"] | ["continue","the","game"] | ["continue","this","game"]);
-    if requested(goal) || board_command {
-        return Route::Board;
-    }
-    if (page || has("chess")) && (has("hint") || has("suggest") || has("analyze")
-        || has("analyse") || has("move") || (has("best") && has("move")) || g.contains("what should i play")) {
+    // 2. Hint / move-advice requests on chess pages still route to Route::Hint.
+    if (page || has("chess"))
+        && (has("hint")
+            || has("suggest")
+            || has("analyze")
+            || has("analyse")
+            || has("move")
+            || (has("best") && has("move"))
+            || g.contains("what should i play"))
+    {
         return Route::Hint;
     }
-    if sudoku_intent(&words, s) {
-        return Route::Puzzle;
+    // 3. Gate Route::Board on live UI state (no hardcoded UI-button verb lists):
+    //    - Naming a visible clickable control ("New Bot", "Rematch") -> Desktop.
+    //    - Blocking modal / dialog / game-over screen -> Desktop.
+    //    - Playable board OR active chess surface (enforces 0-cloud-call guard) -> Board.
+    if let Some(snap) = s {
+        if targets_visible_control(goal, snap) {
+            return Route::Desktop;
+        }
+        if requested(goal) {
+            if board_playable(snap) {
+                return Route::Board;
+            }
+            if page && active(snap) && !has_blocking_modal_or_dialog(snap) {
+                return Route::Board;
+            }
+            return Route::Desktop;
+        }
+        return Route::Desktop;
     }
     Route::Desktop
 }
@@ -2068,9 +2185,11 @@ mod safety {
 
 use crate::games::{Category,GameGate};
 #[test]fn navigation_is_separate_from_assistance(){
- let mut page=UiSnapshot::default();page.window.title="Chess.com".into();
- for cmd in ["close this tab","switch to YouTube","minimize Edge","go back","scroll down","switch tab","maximize","open https://example.org",
-  "Please press a new bot and play the game.","tap new bot","hit rematch","switch bot and play","play a new game","start a new bot"]{
+ let mut page=UiSnapshot::default();
+ page.window.hwnd=17;
+ page.window.title="Chess.com".into();
+ page.nodes.push(glide_uia::UiNode{id:"page-1".into(),role:"doc".into(),value:Some("https://www.chess.com/play/computer/example".into()),..Default::default()});
+ for cmd in ["close this tab","switch to YouTube","minimize Edge","go back","scroll down","switch tab","maximize","open https://example.org"]{
  assert_eq!(route(cmd,Some(&page)),Route::Desktop,"{cmd}");
  }
  for cmd in ["play the chess game till you checkmate the opponent","play this bot","play chess"]{
@@ -2079,6 +2198,13 @@ use crate::games::{Category,GameGate};
  for cmd in ["suggest a move","analyze this position","hint"]{
  assert_eq!(route(cmd,Some(&page)),Route::Hint,"{cmd}");
  }
+ // Modal + visible UI button route to Desktop without any hardcoded verb lists.
+ let mut modal_page=page.clone();
+ modal_page.nodes.push(glide_uia::UiNode{role:"dialog".into(),dialog_title:Some("You Won!".into()),..Default::default()});
+ modal_page.nodes.push(glide_uia::UiNode{role:"button".into(),name:"New Bot".into(),is_enabled:true,rect:Rect{left:10,top:10,right:110,bottom:40},..Default::default()});
+ assert!(!board_playable(&modal_page));
+ assert_eq!(route("Please press a new bot and play the game.",Some(&modal_page)),Route::Desktop);
+ assert_eq!(route("Tap rematch and beat this bot",Some(&modal_page)),Route::Desktop);
 }
 
 #[cfg(test)]

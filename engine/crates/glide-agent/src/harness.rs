@@ -1246,6 +1246,19 @@ impl AgentHarness {
                                 Err(reason)=>{final_summary=reason.to_string();break;}
                             }
                         }
+                        Err(e) if e.downcast_ref::<crate::bot::BoardStartError>().is_some_and(|err| {
+                            matches!(err, crate::bot::BoardStartError::NotReady(_))
+                        }) => {
+                            // Soft fallthrough (BUADive pattern): board is occluded by a modal or
+                            // on a lobby/setup screen. Hand off cleanly to the general desktop planner.
+                            tracing::info!(
+                                game_mode = "computer_chess",
+                                local_eligible = false,
+                                reason = %e,
+                                "Board not ready; falling through to desktop planner"
+                            );
+                            game_mode = None;
+                        }
                         Err(e) => {
                             tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
                             final_summary = e.to_string();

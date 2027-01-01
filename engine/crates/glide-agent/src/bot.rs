@@ -365,7 +365,22 @@ fn continuation(before: &Board, expected: &Board, side: Color, mask: u64,
         // complete explanation before allowing cleared highlights.
         let exact = |b: &Board| changed_squares(before, b, side) == mask;
         if let Some(mv) = unique_matching_reply(expected, exact)
-            .or_else(|| unique_matching_reply(expected, covers)) {
+            .or_else(|| {
+                // When our own move's squares are already inside `mask`, isolate the
+                // opponent's reply squares so cleared highlights don't make `covers` ambiguous.
+                let own_mask = changed_squares(before, expected, side);
+                let reply_mask = mask & !own_mask;
+                if reply_mask != 0 && own_mask != 0 {
+                    unique_matching_reply(expected, |b| {
+                        let rc = changed_squares(expected, b, side);
+                        rc != 0 && rc == reply_mask
+                    })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| unique_matching_reply(expected, covers))
+        {
             return Some(Progress::Reply(mv));
         }
     }
@@ -978,7 +993,8 @@ impl Game {
             vec![self.board.hash()]
         };
         let observed = position(s, &[]).and_then(|(board, _, hashes)| {
-            (hashes.ends_with(&anchor) || hashes[..hashes.len()-1].ends_with(&anchor))
+            (hashes.ends_with(&anchor)
+                || (hashes.len() > 1 && hashes[..hashes.len() - 1].ends_with(&anchor)))
                 .then_some(board)
         }).or_else(|| exposed_position(s));
         let mut reply = continuation(&self.board, expected, self.color, mask, observed.as_ref());

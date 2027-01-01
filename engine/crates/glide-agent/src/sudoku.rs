@@ -281,15 +281,30 @@ pub(crate) async fn run(
         let (puzzle, rects) = Puzzle::read(&s)?;
         Ok::<_, anyhow::Error>((puzzle, s, rects))
     };
-    let budget = std::sync::atomic::AtomicU8::new(0);
     let read = || async {
-        let first = observe(false).await;
-        if first.is_ok() || budget.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 {
-            return first;
+        // Transient row/column/3x3 box completion animations on web Sudoku boards
+        // last ~500-900 ms. Retry per read (with zero delay when clean) instead of
+        // burning a single global budget across all 81 cells.
+        let mut last_err = None;
+        for attempt in 0..10 {
+            ensure!(!hub.is_cancelled() && !hub.is_paused(), "Interrupted puzzle");
+            match observe(attempt > 0).await {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let transient = msg.contains("No readable 9 by 9 grid")
+                        || msg.contains("Focus the Sudoku canvas")
+                        || msg.contains("Unreadable cell")
+                        || msg.contains("Mistake count unavailable");
+                    if !transient {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+                }
+            }
         }
-
-        tokio::time::sleep(std::time::Duration::from_millis(95)).await;
-        observe(true).await
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No readable 9 by 9 grid")))
     };
     let (mut current, start, _) = observe(true).await?;
     let confirmed = read().await?.0;
@@ -315,7 +330,13 @@ pub(crate) async fn run(
         let mut tapped = false;
         loop {
             let (now, page, bounds) = read().await?;
-            ensure!(now == current, "Puzzle changed before input");
+            if now != current {
+                if current.consistent(&now, &current.digits) {
+                    current = now;
+                } else {
+                    anyhow::bail!("Puzzle changed before input");
+                }
+            }
             ensure!(
                 !notes_enabled(&page),
                 "Turn off notes before entering digits"
@@ -343,12 +364,17 @@ pub(crate) async fn run(
                 gate.check(&page, hub, "click", serde_json::json!({"x":x,"y":y}))?;
                 glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
                 glide_cursor::input::window_tap(hwnd, x, y)?;
-                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
-                let (focused, _, _) = read().await?;
-                ensure!(
-                    current.consistent(&focused, &expected) && focused.selected == Some(target),
-                    "Could not verify new selection"
-                );
+                let mut focused_ok = None;
+                for _ in 0..5 {
+                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                    if let Ok((cand, _, _)) = read().await {
+                        if current.consistent(&cand, &expected) && cand.selected == Some(target) {
+                            focused_ok = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                let focused = focused_ok.context("Could not verify new selection")?;
                 current = focused;
                 tapped = true;
                 use_tap = false;

@@ -26,15 +26,22 @@ pub(crate) fn requested(goal: &str) -> bool {
 }
 
 fn computer(s: &UiSnapshot) -> bool {
-    let mut docs = s.nodes.iter().filter(|n| n.role == "doc");
-    let Some(url) = docs.next().and_then(|n| n.value.as_deref()) else {
-        return false;
-    };
-    docs.next().is_none()
-        && matches!(
-            url.split(['?', '#']).next().unwrap().trim_end_matches('/'),
+    // Allow Chess.com computer/bot games on both `/play/computer` and `/game/computer/...`,
+    // and tolerate extra iframe/ad `doc` nodes exposed by Edge while keeping live human games blocked.
+    s.nodes.iter().any(|n| {
+        if n.role != "doc" {
+            return false;
+        }
+        let Some(url) = n.value.as_deref() else {
+            return false;
+        };
+        let path = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+        matches!(
+            path,
             "https://www.chess.com/play/computer" | "https://chess.com/play/computer"
-        )
+        ) || path.starts_with("https://www.chess.com/game/computer")
+            || path.starts_with("https://chess.com/game/computer")
+    })
 }
 
 fn side(s: &UiSnapshot) -> Option<Color> {

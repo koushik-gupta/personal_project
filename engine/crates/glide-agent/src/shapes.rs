@@ -46,8 +46,66 @@ fn classify(points: &[Point]) -> Option<&'static str> {
     (points.len() <= 7).then_some("l")
 }
 
-/// Translate geometric strokes into editable native elements. Leave organic curves to the pen.
+/// Draw an Excalidraw plan with native elements, choosing each shape tool again as needed.
 pub fn native(steps: Vec<PlannedStep>, goal: &str) -> Vec<PlannedStep> {
+    reselect_tools(native_strokes(steps, goal))
+}
+
+/// Excalidraw returns to the selection tool after each shape, so a second drag would
+/// select or move things instead of drawing. Choose the shape tool again before it.
+fn reselect_tools(steps: Vec<PlannedStep>) -> Vec<PlannedStep> {
+    let mut out = Vec::with_capacity(steps.len());
+    let mut shape: Option<PlannedStep> = None;
+    let (mut used, mut locked) = (false, false);
+    for step in steps {
+        if step.tool == "drag" {
+            if let Some(tool) = shape.as_ref().filter(|_| used && !locked) {
+                out.push(tool.clone());
+            }
+            used = true;
+        } else if let Some(choice) = tool_choice(&step) {
+            match choice {
+                Choice::Lock => locked = true,
+                Choice::Shape => (shape, used) = (Some(step.clone()), false),
+                Choice::Other => shape = None,
+            }
+        }
+        out.push(step);
+    }
+    out
+}
+
+enum Choice {
+    Shape,
+    Other,
+    Lock,
+}
+
+/// What a step does to Excalidraw's active tool, by toolbar name or shortcut key.
+fn tool_choice(step: &PlannedStep) -> Option<Choice> {
+    let arg = |k: &str| step.args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    match step.tool.as_str() {
+        "click" => {
+            let name = arg("name");
+            match name.as_str() {
+                "rectangle" | "diamond" | "ellipse" | "arrow" | "line" => Some(Choice::Shape),
+                "selection" | "text" | "draw" | "eraser" => Some(Choice::Other),
+                _ if name.starts_with("keep selected tool active") => Some(Choice::Lock),
+                _ => None,
+            }
+        }
+        "hotkey" => match arg("keys").as_str() {
+            "2" | "3" | "4" | "5" | "6" | "r" | "d" | "o" | "a" | "l" => Some(Choice::Shape),
+            "0" | "1" | "7" | "8" | "9" | "v" | "p" | "t" | "e" | "h" | "escape" => Some(Choice::Other),
+            "q" => Some(Choice::Lock),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Translate geometric strokes into editable native elements. Leave organic curves to the pen.
+fn native_strokes(steps: Vec<PlannedStep>, goal: &str) -> Vec<PlannedStep> {
     let low = goal.to_ascii_lowercase();
     if ["freehand", "pen tool", "pencil", "hand drawn"]
         .iter()
@@ -102,6 +160,19 @@ pub fn native(steps: Vec<PlannedStep>, goal: &str) -> Vec<PlannedStep> {
         out.push(key("escape"));
     }
     out
+}
+
+#[test]
+fn a_shape_tool_is_chosen_again_before_each_drag() {
+    let step = |tool: &str, args| PlannedStep { tool: tool.into(), args };
+    let drag = || step("drag", json!({"from_x":1,"from_y":1,"to_x":9,"to_y":9}));
+    let tools = |steps: Vec<PlannedStep>| {
+        native(steps, "draw boxes").iter().map(|s| format!("{}{}", s.tool, s.args.get("name").or_else(|| s.args.get("keys")).and_then(|v| v.as_str()).unwrap_or(""))).collect::<Vec<_>>()
+    };
+    let plan = vec![step("click", json!({"name":"Rectangle"})), drag(), drag(), step("hotkey", json!({"keys":"8"})), step("click", json!({"x":5,"y":5})), step("hotkey", json!({"keys":"escape"})), drag()];
+    assert_eq!(tools(plan), ["clickRectangle", "drag", "clickRectangle", "drag", "hotkey8", "click", "hotkeyescape", "drag"]);
+    let locked = vec![step("hotkey", json!({"keys":"q"})), step("hotkey", json!({"keys":"2"})), drag(), drag()];
+    assert_eq!(tools(locked), ["hotkeyq", "hotkey2", "drag", "drag"]);
 }
 
 #[test]

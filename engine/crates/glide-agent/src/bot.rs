@@ -534,20 +534,34 @@ fn snap_board_top(
 }
 
 async fn observe(uia:&glide_uia::UiaEngine,cfg:&glide_core::AppConfig,hwnd:isize,reset:bool)->Result<UiSnapshot>{
+    observe_locked(uia,cfg,hwnd,reset,None).await
+}
+
+async fn observe_locked(
+    uia: &glide_uia::UiaEngine,
+    cfg: &glide_core::AppConfig,
+    hwnd: isize,
+    reset: bool,
+    locked: Option<Rect>,
+) -> Result<UiSnapshot> {
     let mut s=if reset {uia.reacquire_game().await?} else {uia.game_document().await?};
     ensure!(s.window.hwnd==hwnd && !s.is_excluded_window &&
         !cfg.is_app_excluded(&s.window.process_name,&s.window.title),"Chess window changed or private");
     if chess_board_rect(&s).is_none() {
-        use glide_cursor::{capture_raw_bgra_frame,ScreenResolution,ScreenshotScope};
         ensure!(glide_cursor::foreground_window_rect().is_some_and(|w|w.0==hwnd),"Lost game focus");
-        let f=capture_raw_bgra_frame(ScreenResolution::P720,ScreenshotScope::Window)?;
-        let (x,y,size)=checkerboard(&f.bgra,f.width as usize,f.height as usize)
-            .context("Show the entire 8 by 8 board in the foreground")?;
-        let sx=|x:usize|f.orig_left+x as i32*f.orig_width/f.width as i32;
-        let sy=|y:usize|f.orig_top+y as i32*f.orig_height/f.height as i32;
-        let rect=Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)};
+        let rect = if let Some(rect) = locked {
+            rect
+        } else {
+            use glide_cursor::{capture_raw_bgra_frame,ScreenResolution,ScreenshotScope};
+            let f=capture_raw_bgra_frame(ScreenResolution::P720,ScreenshotScope::Window)?;
+            let (x,y,size)=checkerboard(&f.bgra,f.width as usize,f.height as usize)
+                .context("Show the entire 8 by 8 board in the foreground")?;
+            let sx=|x:usize|f.orig_left+x as i32*f.orig_width/f.width as i32;
+            let sy=|y:usize|f.orig_top+y as i32*f.orig_height/f.height as i32;
+            tracing::info!(bytes_captured=f.bgra.len(),"Local checkerboard detection");
+            Rect{left:sx(x),top:sy(y),right:sx(x+size),bottom:sy(y+size)}
+        };
         s.nodes.push(glide_uia::UiNode{role:"img".into(),automation_id:"local-grid".into(),rect,..Default::default()});
-        tracing::info!(bytes_captured=f.bgra.len(),"Local checkerboard detection");
     }
     Ok(s)
 }
@@ -1002,7 +1016,7 @@ impl Game {
         self.observations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = Instant::now();
-        let mut s = observe(uia,&self.cfg,self.hwnd,false).await?;
+        let mut s = observe_locked(uia,&self.cfg,self.hwnd,false,Some(self.rect)).await?;
         ensure!(
             !self
                 .cfg
@@ -1331,7 +1345,7 @@ impl Game {
                         "Reacquiring stalled chess position"
                     );
                 }
-                let fresh = observe(uia, &self.cfg, self.hwnd, true).await?;
+                let fresh = observe_locked(uia, &self.cfg, self.hwnd, true, (!stalled).then_some(self.rect)).await?;
                 self.guard()?;
                 ensure!(binding(&fresh)? == self.binding && chess_board_rect(&fresh) == Some(self.rect),
                     "recovery.binding_changed");

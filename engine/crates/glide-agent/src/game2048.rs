@@ -265,19 +265,45 @@ fn parse_pow2_exp(text: &str) -> Option<u8> {
 /// Reads a 4x4 2048 grid from visible UIA tile nodes without any site-specific selectors.
 pub(crate) fn read_board(s: &UiSnapshot) -> Option<Board> {
     let mut tiles: Vec<(u8, Rect)> = Vec::new();
+    let mut rejected = 0usize;
     for n in &s.nodes {
-        if n.is_protected || n.rect.width() < 24 || n.rect.height() < 24 {
-            continue;
-        }
-        if (n.rect.width() - n.rect.height()).abs() > n.rect.width() / 2 {
+        if n.is_protected {
             continue;
         }
         let exp = parse_pow2_exp(&n.name).or_else(|| n.value.as_deref().and_then(parse_pow2_exp));
-        if let Some(e) = exp {
-            tiles.push((e, n.rect));
+        let Some(e) = exp else {
+            continue;
+        };
+        if n.rect.width() < 24
+            || n.rect.height() < 24
+            || (n.rect.width() - n.rect.height()).abs() > n.rect.width() / 2
+        {
+            rejected += 1;
+            tracing::info!(
+                role = %n.role,
+                name = %n.name,
+                w = n.rect.width(),
+                h = n.rect.height(),
+                "2048 tile candidate rejected by geometry"
+            );
+            continue;
         }
+        tiles.push((e, n.rect));
     }
     if tiles.len() < 2 {
+        let sample: Vec<String> = s
+            .nodes
+            .iter()
+            .take(30)
+            .map(|n| format!("{}:'{}'@{}x{}", n.role, n.name.trim(), n.rect.width(), n.rect.height()))
+            .collect();
+        tracing::info!(
+            total_nodes = s.nodes.len(),
+            matched = tiles.len(),
+            rejected,
+            sample = ?sample,
+            "2048 read_board insufficient tiles"
+        );
         return None;
     }
     // Deduplicate nested text/container nodes representing the same tile cell.

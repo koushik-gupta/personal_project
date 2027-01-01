@@ -3,11 +3,11 @@ use crate::harness::{
     chess_board_rect, is_chess_game_over, is_chess_move_number, is_chess_san_move,
 };
 use anyhow::{Result, ensure};
-use glide_uia::{Rect, UiSnapshot};
 use cozy_chess::{
     Board, Color, GameStatus, Move,
     util::{display_san_move, display_uci_move, parse_san_move},
 };
+use glide_uia::{Rect, UiSnapshot};
 use std::time::{Duration, Instant};
 
 pub(crate) fn requested(goal: &str) -> bool {
@@ -15,6 +15,7 @@ pub(crate) fn requested(goal: &str) -> bool {
     let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
     let has = |w: &str| words.contains(&w);
     (has("checkmate")
+        || (has("play") && has("chess"))
         || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer"))))
         && ![
             "not", "don", "dont", "stop", "avoid", "explain", "show", "how", "if", "suggest",
@@ -25,25 +26,138 @@ pub(crate) fn requested(goal: &str) -> bool {
         .any(|w| has(w))
 }
 
-fn computer(s: &UiSnapshot) -> bool {
-    // Allow Chess.com computer/bot games on both `/play/computer` and `/game/computer/...`,
-    // and tolerate extra iframe/ad `doc` nodes exposed by Edge while keeping live human games blocked.
-    s.nodes.iter().any(|n| {
-        if n.role != "doc" {
-            return false;
-        }
-        let Some(url) = n.value.as_deref() else {
-            return false;
-        };
-        let path = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
-        matches!(
-            path,
-            "https://www.chess.com/play/computer" | "https://chess.com/play/computer"
-        ) || path.starts_with("https://www.chess.com/game/computer")
-            || path.starts_with("https://chess.com/game/computer")
-    })
+use crate::search::{Ponder, Search, draw as drawn};
+use anyhow::Context;
+use glide_core::SteeringHub;
+use std::sync::Arc;
+#[derive(Debug, PartialEq)]
+struct Binding {
+    hwnd: isize,
+    doc: String,
+    route: String,
+    id: String,
+    opponent: String,
 }
 
+fn binding(s: &UiSnapshot) -> Result<Binding> {
+    ensure!(
+        s.window.hwnd != 0 && !s.is_excluded_window,
+        "Private or missing foreground"
+    );
+    // game_document is the sole source of page-* IDs. Ordinary flat snapshots are never authoritative.
+    let d = s
+        .nodes
+        .first()
+        .filter(|n| n.role == "doc" && n.id.starts_with("page-"))
+        .context("Missing trusted root")?;
+    ensure!(
+        !s.nodes[1..].iter().any(|n| n.role == "doc"),
+        "Unscoped documents"
+    );
+    let url = d
+        .value
+        .as_deref()
+        .context("No browser URL")?
+        .split(['?', '#'])
+        .next()
+        .unwrap();
+    let route = url
+        .strip_prefix("https://www.chess.com/")
+        .or_else(|| url.strip_prefix("https://chess.com/"))
+        .context("Untrusted chess origin")?;
+    let path = route.strip_suffix('/').unwrap_or(route);
+    let id = if path == "play/computer" {
+        // The setup route alone has no stable game identity.
+        s.nodes
+            .iter()
+            .find_map(|n| n.automation_id.strip_prefix("game-id-"))
+            .context("Waiting for a computer game ID")?
+    } else {
+        path.strip_prefix("game/computer/")
+            .context("Human or unknown chess route")?
+    };
+    ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid computer game ID"
+    );
+    ensure!(
+        s.nodes
+            .iter()
+            .filter_map(|n| n.automation_id.strip_prefix("game-id-"))
+            .all(|v| v == id),
+        "Conflicting game identifiers"
+    );
+    let board = chess_board_rect(s).context("No board geometry")?;
+    ensure!(
+        !s.nodes.iter().any(|n| n.role == "img"
+            && n.rect.width() >= 260
+            && n.rect.height() >= 260
+            && (n.rect.width() - n.rect.height()).abs() <= 24
+            && n.rect != board),
+        "Ambiguous board geometry"
+    );
+    let mut bots = s.nodes.iter().filter(|n| {
+        let name = n.name.to_ascii_lowercase();
+        let explicit = name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "bot" | "computer"));
+        matches!(n.role.as_str(), "img" | "text")
+            && explicit
+            && n.rect.bottom <= board.top + 4
+            && n.rect.bottom >= board.top - 100
+            && n.rect.left >= board.left - 8
+            && n.rect.left < board.right
+            && (name.starts_with("avatar")
+                || name.starts_with("opponent")
+                || n.automation_id.contains("player-top"))
+    });
+    let opponent = bots
+        .next()
+        .context("No independent computer opponent badge")?
+        .name
+        .clone();
+    ensure!(bots.all(|n| n.name == opponent), "Conflicting opponents");
+    Ok(Binding {
+        hwnd: s.window.hwnd,
+        doc: d.id.clone(),
+        route: url.into(),
+        id: id.into(),
+        opponent,
+    })
+}
+fn computer(s: &UiSnapshot) -> bool {
+    binding(s).is_ok()
+}
+fn verified_side(s: &UiSnapshot, r: Rect) -> Result<Color> {
+    let color = side(s).context("No player orientation")?;
+    let (file, rank) = if color == Color::White {
+        ("a", "1")
+    } else {
+        ("h", "8")
+    };
+    ensure!(
+        s.nodes.iter().any(|n| n.role == "text"
+            && r.contains_point(n.rect.center().0, n.rect.center().1)
+            && ((n.name == file
+                && n.rect.left < r.left + r.width() / 8
+                && n.rect.bottom > r.bottom - r.height() / 8)
+                || (n.name == rank
+                    && n.rect.bottom > r.bottom - r.height() / 8
+                    && (n.rect.left < r.left + r.width() / 8
+                        || n.rect.right > r.right - r.width() / 8)))),
+        "Board coordinates do not confirm orientation"
+    );
+    ensure!(
+        s.nodes.iter().any(|n| n.role == "img"
+            && n.name.starts_with("Avatar")
+            && n.rect.top >= r.bottom - 4
+            && n.rect.top < r.bottom + 100
+            && n.rect.left >= r.left - 8
+            && n.rect.left < r.right),
+        "Missing local player below board"
+    );
+    Ok(color)
+}
 fn side(s: &UiSnapshot) -> Option<Color> {
     // Dia exposes player orientation via the Explorer link even with the board drawn on canvas.
     let url = s
@@ -73,10 +187,10 @@ fn active(s: &UiSnapshot) -> bool {
 }
 
 /// Preserve a previously verified prefix only when visible rows still overlap it.
-fn replay<'a>(
+fn parse_history<'a>(
     names: impl Iterator<Item = &'a str>,
     previous: &[String],
-) -> Option<(Board, Vec<String>, Vec<u64>)> {
+) -> Option<Vec<String>> {
     let mut entries = Vec::new();
     let mut expecting = None;
     let mut initial = false;
@@ -112,6 +226,13 @@ fn replay<'a>(
     if expecting == Some(2) || (entries.is_empty() && !initial) || !entries.starts_with(previous) {
         return None;
     }
+    Some(entries)
+}
+fn replay<'a>(
+    names: impl Iterator<Item = &'a str>,
+    previous: &[String],
+) -> Option<(Board, Vec<String>, Vec<u64>)> {
+    let entries = parse_history(names, previous)?;
     let mut board = Board::default();
     let mut hashes = vec![board.hash()];
     for san in &entries {
@@ -127,6 +248,16 @@ fn replay<'a>(
 
 pub(crate) struct Game {
     hwnd: isize,
+    observations: std::sync::atomic::AtomicUsize,
+    binding: Binding,
+    gate: GameGate,
+    cfg: glide_core::AppConfig,
+    table: Arc<parking_lot::Mutex<Search>>,
+    predicted: Option<Move>,
+    signal: Option<glide_uia::UiaChangeSignal>,
+    hub: SteeringHub,
+    epoch: u64,
+    generation: u64,
     color: Color,
     pub moves: Vec<String>,
     board: Board,
@@ -144,42 +275,204 @@ fn position(s: &UiSnapshot, previous: &[String]) -> Option<(Board, Vec<String>, 
     )
 }
 
+impl Drop for Game {
+    fn drop(&mut self) {
+        // Counts cover the local game only, excluding initial harness preparation.
+        tracing::info!(
+            game_mode = "computer_chess",
+            uia_dumps = self.observations.load(std::sync::atomic::Ordering::Relaxed),
+            verified_plies = self.moves.len(),
+            "local game closed"
+        );
+    }
+}
 impl Game {
-    pub async fn start(s: &UiSnapshot, uia: &glide_uia::UiaEngine) -> Option<Self> {
-        if !active(s) {
-            return None;
-        }
-        let color = side(s)?;
-        let (board, moves, history) = if let Some(pos) = position(s, &[]) {
-            pos
-        } else {
-            let doc = s.nodes.iter().find(|n| n.role == "doc")?;
-            let rows = uia.read_text_rows(doc.id.clone()).await.ok()?;
-            let full = replay(rows.iter().map(String::as_str), &[])?;
-            // Confirm that today's visible tail agrees with the history we just read.
-            position(s, &full.1)?
-        };
-        let rect = chess_board_rect(s)?;
-        Some(Self {
-            hwnd: s.window.hwnd,
-            color,
-            moves,
-            board,
-            history,
+    pub async fn start(
+        s: &UiSnapshot,
+        uia: &glide_uia::UiaEngine,
+        hub: &SteeringHub,
+        signal: Option<glide_uia::UiaChangeSignal>,
+        cfg: &glide_core::AppConfig,
+    ) -> Result<Self> {
+        let page = uia.game_document().await?;
+        ensure!(
+            s.window.hwnd == page.window.hwnd && !s.is_excluded_window,
+            "Window changed"
+        );
+        ensure!(
+            !cfg.is_app_excluded(&page.window.process_name, &page.window.title),
+            "Private window"
+        );
+        let binding = binding(&page)?;
+        ensure!(active(&page), "Computer game not active");
+        let rect = chess_board_rect(&page).context("Board not found")?;
+        let color = verified_side(&page, rect)?;
+        let complete = position(&page, &[]).or_else(|| {
+            let full = replay(
+                page.nodes
+                    .iter()
+                    .filter(|n| matches!(n.role.as_str(), "history" | "text"))
+                    .map(|n| n.name.as_str()),
+                &[],
+            )?;
+            position(&page, &full.1)
+        });
+        let (board, moves, history) = complete.context("Incomplete or illegal move list")?;
+        Ok(Self {
+            observations: std::sync::atomic::AtomicUsize::new(1),
+            gate: GameGate::new(&page, hub),
+            cfg: cfg.clone(),
+            hwnd: binding.hwnd,
+            binding,
             rect,
+            color,
+            board,
+            moves,
+            history,
+            table: Arc::new(parking_lot::Mutex::new(Search::new())),
+            predicted: None,
+            hub: hub.clone(),
+            epoch: hub.cancel_epoch(),
+            generation: hub.intent_generation(),
+            signal,
         })
     }
-
-    pub fn next(&self) -> Option<Move> {
-        if self.board.side_to_move() != self.color {
+    fn guard(&self) -> Result<()> {
+        ensure!(
+            !self.hub.is_cancelled()
+                && !self.hub.is_paused()
+                && self.hub.cancel_epoch() == self.epoch
+                && self.hub.intent_generation() == self.generation,
+            "Game interrupted"
+        );
+        Ok(())
+    }
+    pub fn next(&mut self) -> Option<Move> {
+        if self.board.side_to_move() != self.color || drawn(&self.board, &self.history) {
             return None;
         }
-        crate::search::choose(&self.board, &self.history, Duration::from_millis(65))
+        if let Some(m) = self.predicted.take().filter(|m| self.board.is_legal(*m)) {
+            return Some(m);
+        }
+        let mut search = self.table.lock();
+        let mv = search.pick(
+            &self.board,
+            &self.history,
+            Duration::from_millis(65),
+            self.hub.cancel_handle(),
+        );
+        tracing::info!(depth=search.depth,tt_hit_rate=search.rate(),mate_distance=?search.mate,"computer search");
+        mv
     }
-    pub fn label(&self, mv: Move) -> String {
-        display_san_move(&self.board, mv).to_string()
+    pub fn label(&self, m: Move) -> String {
+        display_san_move(&self.board, m).to_string()
     }
-
+    async fn read(&mut self, uia: &glide_uia::UiaEngine) -> Result<UiSnapshot> {
+        self.guard()?;
+        self.observations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t = Instant::now();
+        let mut s = uia.game_document().await?;
+        ensure!(
+            !self
+                .cfg
+                .is_app_excluded(&s.window.process_name, &s.window.title)
+                && binding(&s)? == self.binding,
+            "Computer game changed"
+        );
+        if chess_board_rect(&s) != Some(self.rect) {
+            let r = chess_board_rect(&s).context("Board disappeared")?;
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            self.guard()?;
+            self.observations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let refreshed = uia.game_document().await?;
+            ensure!(
+                binding(&refreshed)? == self.binding
+                    && !self
+                        .cfg
+                        .is_app_excluded(&refreshed.window.process_name, &refreshed.window.title)
+                    && chess_board_rect(&refreshed) == Some(r)
+                    && verified_side(&refreshed, r)? == self.color
+                    && self.update(&refreshed).is_some(),
+                "Could not reacquire board"
+            );
+            self.rect = r;
+            s = refreshed;
+            tracing::info!(layout_recoveries = 1, "board reacquired");
+        }
+        self.guard()?;
+        tracing::info!(
+            board_read_ms = t.elapsed().as_millis() as u64,
+            "game observation"
+        );
+        Ok(s)
+    }
+    fn update(&self, s: &UiSnapshot) -> Option<(Board, Vec<String>, Vec<u64>)> {
+        let t = Instant::now();
+        let moves = parse_history(
+            s.nodes
+                .iter()
+                .filter(|n| n.role == "text")
+                .map(|n| n.name.as_str()),
+            &self.moves,
+        )?;
+        let mut b = self.board.clone();
+        let mut h = self.history.clone();
+        for san in &moves[self.moves.len()..] {
+            let m = parse_san_move(&b, &san.replace('0', "O")).ok()?;
+            if !b.is_legal(m) {
+                return None;
+            }
+            b.play_unchecked(m);
+            h.push(b.hash());
+        }
+        tracing::info!(
+            state_update_ms = t.elapsed().as_millis() as u64,
+            "legal suffix"
+        );
+        Some((b, moves, h))
+    }
+    async fn tap(
+        &mut self,
+        uia: &glide_uia::UiaEngine,
+        x: i32,
+        y: i32,
+        promotion: Option<&str>,
+    ) -> Result<()> {
+        let old_rect = self.rect;
+        let s = self.read(uia).await?;
+        ensure!(
+            old_rect == self.rect,
+            "Layout shifted during input. Selection uncertain; no tap replayed."
+        );
+        ensure!(
+            active(&s) && verified_side(&s, self.rect)? == self.color,
+            "Board state changed"
+        );
+        ensure!(
+            self.update(&s).is_some_and(|(_, m, _)| m == self.moves),
+            "Position changed before input"
+        );
+        if let Some(piece) = promotion {
+            ensure!(
+                picker(&s, piece, self.rect) == Some((x, y)),
+                "Promotion selection changed"
+            )
+        }
+        uia.game_target(&s, (x, y), false).await?;
+        self.guard()?;
+        self.gate
+            .check(&s, &self.hub, "click", serde_json::json!({"x":x,"y":y}))?;
+        glide_cursor::input::ensure_not_confirm_dialog(self.hwnd)?;
+        let t = Instant::now();
+        glide_cursor::input::window_tap(self.hwnd, x, y)?;
+        tracing::info!(
+            input_dispatch_ms = t.elapsed().as_millis() as u64,
+            "board input"
+        );
+        Ok(())
+    }
     pub async fn play(
         &mut self,
         mv: Option<Move>,
@@ -187,45 +480,74 @@ impl Game {
         cursor: Option<&glide_cursor::CursorAnimator>,
     ) -> Result<(UiSnapshot, Option<bool>)> {
         let mut expected = self.board.clone();
-        let mut required = self.moves.len();
-        if let Some(mv) = mv {
-            let uci = display_uci_move(&self.board, mv).to_string();
-            let bytes = uci.as_bytes();
-            for pair in bytes[..4].chunks_exact(2) {
-                let mut file = (pair[0] - b'a') as i32;
-                let mut rank = (b'8' - pair[1]) as i32;
+        let mut path = self.history.clone();
+        ensure!(
+            !drawn(&self.board, &self.history),
+            "Draw by repetition or move counter"
+        );
+        let mut events = self.signal.as_ref().map(|s| s.subscribe());
+        let mut promotion = None;
+        ensure!(
+            mv.is_some() || self.board.side_to_move() != self.color,
+            "No legal local response"
+        );
+        if let Some(m) = mv {
+            ensure!(
+                self.board.is_legal(m) && self.board.side_to_move() == self.color,
+                "Illegal reply"
+            );
+            let uci = display_uci_move(&self.board, m).to_string();
+            promotion = promotion_name(&uci);
+            for pair in uci.as_bytes()[..4].chunks_exact(2) {
+                let (mut f, mut r) = ((pair[0] - b'a') as i32, (b'8' - pair[1]) as i32);
                 if self.color == Color::Black {
-                    file = 7 - file;
-                    rank = 7 - rank;
+                    f = 7 - f;
+                    r = 7 - r
                 }
-                let x = self.rect.left + (2 * file + 1) * self.rect.width() / 16;
-                let y = self.rect.top + (2 * rank + 1) * self.rect.height() / 16;
+                let x = self.rect.left + (2 * f + 1) * self.rect.width() / 16;
+                let y = self.rect.top + (2 * r + 1) * self.rect.height() / 16;
+                self.guard()?;
                 if let Some(c) = cursor {
                     ensure!(
-                        c.glide_to(x, y, 55, self.label(mv), true),
-                        "Cancelled by user."
-                    );
+                        c.glide_to(x, y, 55, self.label(m), true),
+                        "Cancelled by user"
+                    )
                 }
-                glide_cursor::input::window_tap(self.hwnd, x, y)?;
+                self.tap(uia, x, y, None).await?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
-            expected.play_unchecked(mv);
-            required += 1;
+            expected.play_unchecked(m);
+            path.push(expected.hash());
         }
+        let required = path.len() - 1;
         let started = Instant::now();
+        let ponder = Ponder::start(self.table.clone(), expected.clone(), path);
+        let mut delay = 65;
+        let mut changed_at = Instant::now();
+        let mut prior = None;
+        let mut observed_own = None;
         loop {
-            let s = uia.snapshot_foreground(240).await?;
+            self.guard()?;
             ensure!(
-                s.window.hwnd == self.hwnd && computer(&s),
-                "Computer board left the foreground."
+                started.elapsed() < Duration::from_secs(8),
+                "No verified reply; no replay"
             );
-            if let Some((b, moves, history)) = position(&s, &self.moves) {
+            let verify = Instant::now();
+            let s = self.read(uia).await?;
+            if let Some((b, moves, h)) = self.update(&s) {
                 if moves.len() >= required {
                     ensure!(
-                        history[required] == expected.hash(),
-                        "The recorded move differed from the selected move."
+                        h[required] == expected.hash(),
+                        "Unexpected move or promotion"
                     );
                     let status = b.status();
+                    if observed_own.is_none() {
+                        observed_own = Some(Instant::now());
+                    }
+                    tracing::info!(
+                        verify_ms = verify.elapsed().as_millis() as u64,
+                        "move verified"
+                    );
                     if status != GameStatus::Ongoing || is_chess_game_over(&s) {
                         self.moves = moves;
                         return Ok((
@@ -233,31 +555,104 @@ impl Game {
                             Some(status == GameStatus::Won && b.side_to_move() != self.color),
                         ));
                     }
-                    if b.side_to_move() == self.color
-                        && moves.len() == required + 1
-                        && active(&s)
-                        && side(&s) == Some(self.color)
-                    {
+                    if moves.len() == required + 1 && b.side_to_move() == self.color {
                         ensure!(
-                            chess_board_rect(&s) == Some(self.rect),
-                            "Board layout changed."
+                            active(&s) && verified_side(&s, self.rect)? == self.color,
+                            "Unverified opponent reply"
+                        );
+                        self.predicted = ponder.finish(&b, &h);
+                        tracing::info!(
+                            ponder_hits = self.predicted.is_some() as u8,
+                            opponent_wait_ms = observed_own.unwrap().elapsed().as_millis() as u64,
+                            "observed reply"
                         );
                         self.board = b;
+                        self.history = h;
                         self.moves = moves;
-                        self.history = history;
                         return Ok((s, None));
                     }
+                } else if let Some(piece) = promotion
+                    && let Some((x, y)) = picker(&s, piece, self.rect)
+                {
+                    self.tap(uia, x, y, Some(piece)).await?;
+                    promotion = None;
                 }
             }
             ensure!(
                 started.elapsed() < Duration::from_secs(8),
-                "Could not verify the computer's reply. Stopped before repeating a move."
+                "Reply not verified; move will not be repeated"
             );
-            tokio::time::sleep(Duration::from_millis(55)).await;
+            // UIA wakes are hints. Ads and unrelated controls must not trigger
+            // expensive tree reads while the board is unchanged.
+            let r = self.rect;
+            loop {
+                self.guard()?;
+                let timeout = Duration::from_millis(delay);
+                if let Some(rx) = events.as_mut() {
+                    let _ = tokio::time::timeout(timeout, rx.changed()).await;
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                } else {
+                    tokio::time::sleep(timeout).await
+                }
+                delay = (delay * 2).min(360);
+                if uia.game_row_changed().await.unwrap_or(true) {
+                    break;
+                }
+                let fg = uia.foreground_window_info().await?;
+                ensure!(
+                    fg.hwnd == self.hwnd && !self.cfg.is_app_excluded(&fg.process_name, &fg.title),
+                    "Foreground changed"
+                );
+                if changed_at.elapsed() >= Duration::from_millis(750) || promotion.is_some() {
+                    break;
+                }
+                let Ok(frame) = glide_cursor::capture_cv_region(
+                    Some(self.hwnd),
+                    Some((r.left, r.top, r.width(), r.height())),
+                ) else {
+                    break;
+                };
+                let changed = prior
+                    .replace(frame)
+                    .is_none_or(|old| old.diff(prior.as_ref().unwrap()).is_visual_change());
+                if changed {
+                    break;
+                }
+            }
+            changed_at = Instant::now();
         }
     }
 }
-
+fn promotion_name(uci: &str) -> Option<&'static str> {
+    match uci.as_bytes().get(4)? {
+        b'q' => Some("queen"),
+        b'r' => Some("rook"),
+        b'b' => Some("bishop"),
+        b'n' => Some("knight"),
+        _ => None,
+    }
+}
+fn picker(s: &UiSnapshot, piece: &str, r: Rect) -> Option<(i32, i32)> {
+    let mut matches = s.nodes.iter().filter(|n| {
+        n.is_enabled
+            && n.role == "btn"
+            && n.name.eq_ignore_ascii_case(&format!("Promote to {piece}"))
+            && r.contains_point(n.rect.center().0, n.rect.center().1)
+    });
+    let p = matches.next()?.rect.center();
+    matches.next().is_none().then_some(p)
+}
+#[test]
+fn promotion_choices() {
+    for (m, p) in [
+        ("e7e8q", "queen"),
+        ("a2a1n", "knight"),
+        ("e7e8r", "rook"),
+        ("a7a8b", "bishop"),
+    ] {
+        assert_eq!(promotion_name(m), Some(p))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,9 +684,14 @@ mod tests {
         match_app_dpi();
         let uia = glide_uia::UiaEngine::start()?;
         let s = uia.snapshot_foreground(240).await?;
-        let game = Game::start(&s, &uia)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let game = Game::start(
+            &s,
+            &uia,
+            &SteeringHub::default(),
+            None,
+            &glide_core::AppConfig::default(),
+        )
+        .await?;
         let r = game.rect;
         let shot = glide_cursor::capture_screenshot(
             glide_cursor::ScreenResolution::P480,
@@ -316,9 +716,14 @@ mod tests {
         match_app_dpi();
         let uia = glide_uia::UiaEngine::start()?;
         let s = uia.snapshot_foreground(240).await?;
-        let mut game = Game::start(&s, &uia)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let mut game = Game::start(
+            &s,
+            &uia,
+            &SteeringHub::default(),
+            None,
+            &glide_core::AppConfig::default(),
+        )
+        .await?;
         let mv = game.next();
         let start = Instant::now();
         println!("{} | {:?} | {:?}", game.board, game.rect, mv);
@@ -354,5 +759,202 @@ mod tests {
         ] {
             assert!(!requested(s));
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum Route {
+    Board,
+    Puzzle,
+    Deny,
+    Desktop,
+}
+pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
+    let g = goal.to_ascii_lowercase();
+    let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
+    let page = s.is_some_and(|s| {
+        s.window.title.to_ascii_lowercase().contains("chess")
+            || s.nodes.iter().filter(|n| n.role == "doc").any(|n| {
+                let v = n.value.as_deref().unwrap_or("").to_ascii_lowercase();
+                v.contains("chess.com") || v.contains("lichess.org")
+            })
+    });
+    if requested(goal) {
+        return Route::Board;
+    }
+    if page || words.contains(&"chess") || g.contains("lichess") || g.contains("checkmate") {
+        return Route::Deny;
+    }
+    if (words.contains(&"sudoku")
+        || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
+        && words
+            .iter()
+            .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
+    {
+        return Route::Puzzle;
+    }
+    Route::Desktop
+}
+#[cfg(test)]
+mod safety {
+    use super::*;
+    use glide_uia::UiNode;
+    fn page(route: &str) -> UiSnapshot {
+        let mut s = UiSnapshot::default();
+        s.window.hwnd = 17;
+        s.window.title = "Chess.com".into();
+        s.nodes = vec![
+            UiNode {
+                role: "doc".into(),
+                id: "page-1".into(),
+                value: Some(route.into()),
+                ..Default::default()
+            },
+            UiNode {
+                role: "img".into(),
+                rect: Rect {
+                    left: 200,
+                    top: 120,
+                    right: 680,
+                    bottom: 600,
+                },
+                ..Default::default()
+            },
+            UiNode {
+                role: "img".into(),
+                name: "Avatar computer bot".into(),
+                rect: Rect {
+                    left: 210,
+                    top: 65,
+                    right: 245,
+                    bottom: 112,
+                },
+                ..Default::default()
+            },
+        ];
+        s
+    }
+    #[test]
+    fn requires_bot_and_game_id() {
+        let mut s = page("https://www.chess.com/play/computer");
+        assert!(binding(&s).is_err());
+        s.nodes[1].automation_id = "game-id-42".into();
+        let setup = binding(&s).unwrap();
+        s.nodes[0].value = Some("https://chess.com/game/computer/42?x=1".into());
+        let game = binding(&s).unwrap();
+        assert_ne!(setup, game);
+        s.nodes[0].id = "page-2".into();
+        assert_ne!(binding(&s).unwrap(), game);
+        s.nodes.pop();
+        assert!(binding(&s).is_err());
+    }
+    #[test]
+    fn conflicting_ids_and_boards_stop() {
+        let mut s = page("https://chess.com/game/computer/42");
+        s.nodes[1].automation_id = "game-id-8".into();
+        assert!(binding(&s).is_err());
+        s.nodes[1].automation_id.clear();
+        let mut other = s.nodes[1].clone();
+        other.rect.top += 10;
+        s.nodes.push(other);
+        assert!(binding(&s).is_err());
+    }
+    #[test]
+    fn unsafe_pages_have_no_dispatch() {
+        let mut cloud = 0;
+        let mut moves = 0;
+        for url in [
+            "https://www.chess.com/game/live/12",
+            "https://chess.com/game/daily/7",
+            "https://chess.com/game/computerized/23",
+            "https://chess.com.evil.test/game/computer/1",
+            "http://chess.com/game/computer/42",
+            "https://chess.com/game/computer/",
+            "https://chess.com/game/computer/42/extra",
+            "",
+        ] {
+            let mut s = page(url);
+            for _ in 0..2 {
+                for goal in ["play chess", "checkmate him", "suggest a move", "click e4"] {
+                    match route(goal, Some(&s)) {
+                        Route::Board => moves += binding(&s).is_ok() as usize,
+                        Route::Desktop => cloud += 1,
+                        Route::Deny => {}
+                        Route::Puzzle => panic!(),
+                    }
+                }
+                s.nodes.push(
+                    page("https://www.chess.com/game/computer/42")
+                        .nodes
+                        .remove(0),
+                );
+            }
+        }
+        assert_eq!((moves, cloud), (0, 0));
+        assert!(requested("play chess"));
+    }
+}
+
+use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
+pub(crate) struct GameGate {
+    gate: ExecutionGate,
+    window: WindowBinding,
+    epoch: u64,
+    generation: u64,
+    seq: u64,
+}
+impl GameGate {
+    fn window(s: &UiSnapshot) -> WindowBinding {
+        WindowBinding {
+            hwnd: s.window.hwnd,
+            title: s.window.title.clone(),
+            process_name: s.window.process_name.clone(),
+        }
+    }
+    pub fn new(s: &UiSnapshot, hub: &SteeringHub) -> Self {
+        Self {
+            gate: ExecutionGate::new(),
+            window: Self::window(s),
+            epoch: hub.cancel_epoch(),
+            generation: hub.intent_generation(),
+            seq: 0,
+        }
+    }
+    pub fn check(
+        &mut self,
+        s: &UiSnapshot,
+        hub: &SteeringHub,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<()> {
+        self.seq += 1;
+        self.gate.note_dom_refreshed();
+        ensure!(
+            !hub.is_cancelled()
+                && !hub.is_paused()
+                && self
+                    .gate
+                    .check_intent_generation(self.generation, hub.intent_generation())
+                    == GateVerdict::Allow,
+            "Interrupted game"
+        );
+        let verdict = self.gate.check_and_commit(&DispatchCheck {
+            key: ActionKey {
+                run_id: s.nodes[0].id.clone(),
+                plan_revision: 0,
+                seq: self.seq,
+            },
+            action_cancel_generation: self.epoch,
+            current_cancel_generation: hub.cancel_epoch(),
+            action_dom_generation: self.gate.dom_generation(),
+            provider_ready: true,
+            tool,
+            args: &args,
+            bound_window: Some(&self.window),
+            current_window: Some(&Self::window(s)),
+            consequential_authorized: false,
+        });
+        ensure!(verdict == GateVerdict::Allow, "Input blocked: {verdict:?}");
+        Ok(())
     }
 }

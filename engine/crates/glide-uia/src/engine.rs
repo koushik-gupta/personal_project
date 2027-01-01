@@ -32,6 +32,12 @@ pub struct UiaActionResult {
 }
 
 enum UiaCommand {
+    #[cfg(windows)]
+    GameTarget { hwnd:isize, doc:String, url:String, point:(i32,i32), keyboard:bool, reply:oneshot::Sender<Result<()>> },
+    #[cfg(windows)]
+    GameRow(oneshot::Sender<Result<bool>>),
+    #[cfg(windows)]
+    GameDocument(oneshot::Sender<Result<UiSnapshot>>),
     ReadTextRows {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
@@ -148,6 +154,14 @@ impl UiaEngine {
                 };
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        #[cfg(windows)]
+                        UiaCommand::GameTarget{hwnd,doc,url,point,keyboard,reply}=>{
+                            let _=reply.send(backend.game_target(hwnd,&doc,&url,point,keyboard));
+                        }
+                        #[cfg(windows)]
+                        UiaCommand::GameRow(reply) => { let _ = reply.send(backend.game_row_changed()); }
+                        #[cfg(windows)]
+                        UiaCommand::GameDocument(reply) => { let _ = reply.send(backend.game_document()); }
                         UiaCommand::ReadTextRows { element_id, reply } => {
                             let _ = reply.send(backend.read_text_rows(&element_id));
                         }
@@ -239,6 +253,68 @@ impl UiaEngine {
         }
     }
 
+    pub async fn game_target(
+        &self,
+        page: &UiSnapshot,
+        point: (i32, i32),
+        keyboard: bool,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let doc = page
+                .nodes
+                .first()
+                .ok_or_else(|| anyhow!("No game document"))?;
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(UiaCommand::GameTarget {
+                    hwnd: page.window.hwnd,
+                    doc: doc.id.clone(),
+                    url: doc
+                        .value
+                        .clone()
+                        .ok_or_else(|| anyhow!("Missing document URL"))?,
+                    point,
+                    keyboard,
+                    reply,
+                })
+                .map_err(|_| anyhow!("UIA disconnected"))?;
+            Self::await_reply(rx, "game_target", Duration::from_millis(500)).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (page, point, keyboard);
+            anyhow::bail!("Verified browser game targets require Windows")
+        }
+    }
+
+    /// A change hint only. Never authorizes input.
+    pub async fn game_row_changed(&self) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(UiaCommand::GameRow(reply))
+                .map_err(|_| anyhow!("UIA disconnected"))?;
+            Self::await_reply(rx, "game_row", Duration::from_millis(350)).await
+        }
+        #[cfg(not(windows))]
+        Ok(false)
+    }
+
+    /// Only the active document, excluding embedded frames.
+    pub async fn game_document(&self) -> Result<UiSnapshot> {
+        #[cfg(windows)]
+        {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(UiaCommand::GameDocument(reply))
+                .map_err(|_| anyhow!("UIA disconnected"))?;
+            Self::await_reply(rx, "game_document", Duration::from_millis(1800)).await
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("Verified browser game documents require Windows")
+    }
     /// Read short text rows including scrolled history without exposing offscreen click targets.
     pub async fn read_text_rows(&self, element_id: String) -> Result<Vec<String>> {
         let (reply, rx) = oneshot::channel();
@@ -892,3 +968,23 @@ mod tests {
 pub(crate) use platform::SCRIPT;
 #[cfg(target_os = "linux")]
 pub use platform::{desktop_action, foreground_window, manage_window, window_at, window_info};
+
+// Only document roots reached directly from the host (no document ancestors)
+// may enter game observation. A second top-level document is ambiguous.
+#[cfg(any(windows, test))]
+fn register_game_root<T>(slot: &mut Option<T>, node: T, nested: bool) -> Result<()> {
+    if !nested {
+        anyhow::ensure!(slot.is_none(), "Ambiguous active document");
+        *slot = Some(node);
+    }
+    Ok(())
+}
+#[test]
+fn game_frame_isolation() {
+    let mut root = None;
+    register_game_root(&mut root, "ad", true).unwrap();
+    register_game_root(&mut root, "live", false).unwrap();
+    register_game_root(&mut root, "embedded computer game", true).unwrap();
+    assert_eq!(root, Some("live"));
+    assert!(register_game_root(&mut root, "other", false).is_err());
+}

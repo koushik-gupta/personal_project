@@ -781,6 +781,7 @@ impl AgentHarness {
         #[cfg(target_os = "linux")]
         let mut tried_jev = false;
         let mut bot_game: Option<crate::bot::Game> = None;
+        let mut game_mode=None;
         let mut progress = Progress::default();
         #[cfg(target_os = "linux")]
         let mut cookie_opened = false;
@@ -791,7 +792,7 @@ impl AgentHarness {
         let mut strong_plan = String::new();
         let app_notes = glide_core::AppNotesStore::load();
         'planning: loop {
-            if cfg.model.trim().is_empty() {
+            if cfg.model.trim().is_empty() && crate::bot::route(&input.text,last_snap.as_ref())==crate::bot::Route::Desktop {
                 final_summary = "No model selected. Choose a model in Settings.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
                 break;
@@ -1079,6 +1080,232 @@ impl AgentHarness {
                 break;
             }
 
+            let mut steer_notes: Vec<String> = Vec::new();
+            use crate::bot::Route;
+            let route = crate::bot::route(&input.text, last_snap.as_ref());
+            if route != Route::Desktop {
+                game_mode = Some(route);
+            }
+            if route == Route::Deny
+                && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
+                && !crate::local::is_scroll_command(&input.text)
+            {
+                final_summary = "Chess assistance requires a verified computer opponent.".into();
+                tracing::info!(game_mode="chess",local_eligible=false,rejection_reason=%final_summary,"Game blocked");
+                break;
+            }
+            let local_game = matches!(route, Route::Board | Route::Puzzle);
+            if local_game && !input.is_final {
+                self.live_status.write().activity = Activity::Watching;
+                match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4))
+                    .await
+                {
+                    PendingSpeechWake::Cancelled => {}
+                    PendingSpeechWake::Event(ev) if agenda::is_stale_revision(&input, &ev) => {}
+                    PendingSpeechWake::Event(ev) => {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_some() {
+                            self.hub.bump_intent_generation();
+                        } else {
+                            // The newest note already holds the whole sentence.
+                            steer_notes.retain(|note| !note.starts_with("[LIVE USER STEER]"));
+                            self.apply_steer_event(
+                                &run_id,
+                                step,
+                                &ev,
+                                &mut input,
+                                &mut committed_prefix,
+                                &mut steer_notes,
+                            );
+                        }
+                    }
+                    PendingSpeechWake::LostStream => {
+                        final_summary = "Final speech required for game control.".into();
+                        break;
+                    }
+                }
+                round = round.saturating_sub(1);
+                continue 'planning;
+            }
+
+            if local_game {
+                let reason = if pinned_hwnd.is_some() {
+                    Some("Game input is unavailable in pinned windows")
+                } else if cfg.pointer_independent_mode && route == Route::Board {
+                    Some("Mouse control is disabled")
+                } else if last_snap.as_ref().is_none_or(|s| {
+                    s.is_excluded_window || cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                }) {
+                    Some("Missing or private foreground")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    tracing::info!(game_mode=?route,local_eligible=false,rejection_reason=reason,"Game blocked");
+                    final_summary = reason.into();
+                    break;
+                }
+                let snap = last_snap.as_ref().unwrap();
+                if route == Route::Puzzle {
+                    self.set_status_text("Solving Sudoku locally");
+                    let result = tokio::select! {
+                        biased;
+                        _=self.hub.cancelled()=>Err(anyhow::anyhow!("Cancelled")),
+                        Some(ev)=next_user_intent(steer_rx,&input)=>{
+                            transition=agenda::route(&input,&ev);
+                            if transition.is_none(){self.apply_steer_event(&run_id,step,&ev,&mut input,&mut committed_prefix,&mut steer_notes);}
+                            continue 'planning;
+                        }
+                        result=tokio::time::timeout(Duration::from_secs(90),crate::sudoku::run(&self.executor,&self.hub,&cfg,snap.window.hwnd))=>result.map_err(|_|anyhow::anyhow!("Puzzle deadline reached")).and_then(|r|r),
+                    };
+                    if let Err(reason) = &result {
+                        tracing::info!(game_mode="static_puzzle",local_eligible=false,rejection_reason=%reason,"Puzzle stopped");
+                    }
+                    final_success = result.is_ok();
+                    final_summary = match result {
+                        Ok(()) => "Sudoku verified".into(),
+                        Err(e) => e.to_string(),
+                    };
+                    break;
+                }
+                if bot_game.is_none() {
+                    let start = tokio::select! {
+                       biased;
+                       _=self.hub.cancelled()=>Err(anyhow::anyhow!("Cancelled")),
+                       result=crate::bot::Game::start(snap,&self.executor.uia,&self.hub,self.executor.uia_signal.clone(),&cfg)=>result,
+                    };
+                    match start {
+                        Ok(game) => {
+                            tracing::info!(
+                                game_mode = "computer_chess",
+                                local_eligible = true,
+                                "Game admitted"
+                            );
+                            bot_game = Some(game)
+                        }
+                        Err(e) => {
+                            tracing::info!(game_mode="computer_chess",local_eligible=false,rejection_reason=%e,"Game blocked");
+                            final_summary = e.to_string();
+                            break;
+                        }
+                    }
+                }
+                if let Some(game) = bot_game.as_mut() {
+                    if let Some(ref flag) = self.dom_watch_flag {
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let begin = Instant::now();
+                    let mv = game.next();
+                    tracing::info!(
+                        game_mode = "computer_chess",
+                        search_ms = begin.elapsed().as_secs_f64() * 1000.,
+                        "local decision"
+                    );
+                    let label = mv
+                        .map(|m| game.label(m))
+                        .unwrap_or_else(|| "Awaiting opponent".into());
+                    let args = serde_json::json!({"move":label, "ply":game.moves.len(), "search_ms":begin.elapsed().as_millis()});
+                    self.live_status.write().begin_tool("computer_chess", &args);
+                    self.set_status_text(format!("Computer chess · {label}"));
+                    self.traces.push_event(
+                        &run_id,
+                        TraceEvent::new(
+                            step,
+                            TraceEventKind::ToolCall,
+                            format!("Local · {label}"),
+                            "",
+                        )
+                        .with_tool("computer_chess", args),
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => {
+                            final_summary = "Cancelled by user.".into();
+                            break;
+                        }
+                        Some(ev) = next_user_intent(steer_rx, &input) => {
+                            bot_game = None;
+                            last_snap = None;
+                            if let Some(ref flag) = self.dom_watch_flag {
+                                flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            transition = agenda::route(&input, &ev);
+                            if transition.is_none() {
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                            }
+                            continue 'planning;
+                        }
+                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor)) => result,
+                    };
+                    let elapsed = begin.elapsed().as_millis() as u64;
+                    match result {
+                        Ok((fresh, end)) => {
+                            if mv.is_some() {
+                                local_actions_count += 1;
+                            }
+                            last_action_report = format!(
+                                "Recorded {label}. Latest moves: {}",
+                                game.moves[game.moves.len().saturating_sub(6)..].join(" ")
+                            );
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::ToolResult,
+                                    "Checked computer board",
+                                    &last_action_report,
+                                )
+                                .with_duration(elapsed),
+                            );
+                            last_snap = Some(fresh);
+                            if let Some(won) = end {
+                                final_success = won;
+                                final_quiet = false;
+                                final_summary = if won {
+                                    format!("Checkmate verified after {label}.")
+                                } else {
+                                    "Game ended without a verified checkmate by our side.".into()
+                                };
+                                if won && !pending.is_empty() {
+                                    transition = Some(Change::Finished);
+                                    continue;
+                                }
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        if won {
+                                            TraceEventKind::RunCompleted
+                                        } else {
+                                            TraceEventKind::Error
+                                        },
+                                        "Computer game ended",
+                                        &final_summary,
+                                    ),
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            final_summary = e.to_string();
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::Error,
+                                    "Stopped computer game",
+                                    &final_summary,
+                                )
+                                .with_duration(elapsed),
+                            );
+                            break;
+                        }
+                    }
+                }
+            } else {
+                bot_game = None;
+            }
             // Background watermarked pre-compaction + standby session pre-warm at 70% of rollover
             // budget (turn 7 of 10). Runs concurrently on an isolated sidecar session so turns 8-10
             // execute with ZERO interruption, and Turn 10 swaps in the compressed memory + verbatim
@@ -1193,7 +1420,6 @@ impl AgentHarness {
                     .map(|action| (input.clone(), action))
             } else { None };
             // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
-            let mut steer_notes = Vec::new();
             let mut dom_steers = Vec::new();
             while let Ok(ev) = steer_rx.try_recv() {
                 if ev.source == SteerSource::DomChange {
@@ -1525,9 +1751,8 @@ impl AgentHarness {
                 } else { (direct, false) };
                 #[cfg(not(target_os = "linux"))]
                 let jev_route = false;
-                if !model_ready
+                if route==Route::Desktop && !model_ready
                     && (direct.is_some() || live_board
-                        || crate::bot::requested(&input.text)
                         || crate::tictactoe::requested(&input.text))
                 {
                     // Scoped ReadinessCache with single-flight coalescing (DIVE2.md §1):
@@ -2176,84 +2401,10 @@ impl AgentHarness {
                 }
             }
 
-            // Route verified computer games before screenshot capture or provider startup.
-            if input.is_final && pinned_hwnd.is_none() && !cfg.pointer_independent_mode && crate::bot::requested(&input.text) {
-                if bot_game.is_none() {
-                    // The normal 90-node budget reserves 40 slots for inputs and controls,
-                    // which can silently drop the newest moves even when Resign is visible.
-                    if last_snap.as_ref().is_some_and(is_chess_snap) {
-                        last_snap = self.executor.uia.snapshot_foreground(240).await.ok();
-                    }
-                    if let Some(snap) = &last_snap {
-                        bot_game = crate::bot::Game::start(snap, &self.executor.uia).await;
-                    }
-                }
-                if let Some(game) = bot_game.as_mut() {
-                    if let Some(ref flag) = self.dom_watch_flag {
-                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let begin = Instant::now();
-                    let mv = game.next();
-                    let label = mv.map(|m| game.label(m)).unwrap_or_else(|| "Awaiting opponent".into());
-                    let args = serde_json::json!({"move":label, "ply":game.moves.len(), "search_ms":begin.elapsed().as_millis()});
-                    self.live_status.write().begin_tool("computer_chess", &args);
-                    self.set_status_text(format!("Computer chess · {label}"));
-                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
-                        format!("Local · {label}"), "").with_tool("computer_chess", args));
-                    let result = tokio::select! {
-                        biased;
-                        _ = self.hub.cancelled() => {
-                            final_summary = "Cancelled by user.".into();
-                            break;
-                        }
-                        Some(ev) = next_user_intent(steer_rx, &input) => {
-                            bot_game = None;
-                            last_snap = None;
-                            if let Some(ref flag) = self.dom_watch_flag {
-                                flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            transition = agenda::route(&input, &ev);
-                            if transition.is_none() {
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                            }
-                            continue 'planning;
-                        }
-                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor)) => result,
-                    };
-                    let elapsed = begin.elapsed().as_millis() as u64;
-                    match result {
-                        Ok((fresh, end)) => {
-                            last_action_report = format!("Recorded {label}. Latest moves: {}",
-                                game.moves[game.moves.len().saturating_sub(6)..].join(" "));
-                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
-                                "Checked computer board", &last_action_report).with_duration(elapsed));
-                            last_snap = Some(fresh);
-                            if let Some(won) = end {
-                                final_success = won;
-                                final_quiet = false;
-                                final_summary = if won {format!("Checkmate verified after {label}.")}
-                                    else {"Game ended without a verified checkmate by our side.".into()};
-                                if won && !pending.is_empty() {
-                                    transition = Some(Change::Finished);
-                                    continue;
-                                }
-                                self.traces.push_event(&run_id, TraceEvent::new(step,
-                                    if won {TraceEventKind::RunCompleted} else {TraceEventKind::Error},
-                                    "Computer game ended", &final_summary));
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(e) => {
-                            final_summary = e.to_string();
-                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
-                                "Stopped computer game", &final_summary).with_duration(elapsed));
-                            break;
-                        }
-                    }
-                }
-            } else {
-                bot_game = None;
+            // A failed/uncertain game must never cross the provider boundary.
+            if crate::bot::route(&input.text,last_snap.as_ref())!=crate::bot::Route::Desktop {
+                final_summary="Chess assistance requires a verified computer opponent.".into();
+                break;
             }
 
             // Nothing local matched, so the model is next. Let the sentence end first.
@@ -5673,6 +5824,10 @@ impl AgentHarness {
             m.local_actions += local_actions_count;
             m.streamed_actions += streamed_actions_count;
             m.full_uia_count += full_uia_count;
+            if let Some(mode)=game_mode {
+                tracing::info!(game_mode=?mode,cloud_calls=m.model_calls,images_sent=m.provider_images_count,
+                    uia_dumps=m.full_uia_count, "harness game totals");
+            }
             m.targeted_uia_count += targeted_uia_count;
             m.local_cv_checks += local_cv_checks;
             m.observation_wait_ms += observation_wait_ms;

@@ -65,6 +65,9 @@ impl Drop for ComGuard {
 }
 
 pub(super) struct Backend {
+    game_doc: Option<IUIAutomationElement>,
+    game_id: u64,
+    move_tail: Option<(IUIAutomationElement,String)>,
     element_cache: HashMap<String, (IUIAutomationElement, Rect)>,
     woken_hwnds: HashSet<isize>,
     cache_req: IUIAutomationCacheRequest,
@@ -81,6 +84,197 @@ fn or_foreground(hwnd: isize) -> HWND {
 }
 
 impl Backend {
+    pub fn game_target(
+        &self,
+        hwnd: isize,
+        id: &str,
+        url: &str,
+        (x, y): (i32, i32),
+        keyboard: bool,
+    ) -> Result<()> {
+        unsafe {
+            let doc = self
+                .game_doc
+                .as_ref()
+                .context("Document no longer available")?;
+            anyhow::ensure!(
+                id == format!("page-{}", self.game_id) && GetForegroundWindow() == as_hwnd(hwnd),
+                "Game lost focus"
+            );
+            let mut e = self
+                .automation
+                .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })?;
+            if keyboard {
+                let focus = self.automation.GetFocusedElement()?;
+                let r = focus.CurrentBoundingRectangle()?;
+                anyhow::ensure!(
+                    r.left <= x
+                        && x < r.right
+                        && r.top <= y
+                        && y < r.bottom
+                        && !focus.CurrentIsPassword()?.as_bool()
+                        && self.automation.CompareElements(&e, &focus)?.as_bool(),
+                    "Cell lost keyboard focus"
+                );
+            }
+            let walker = self.automation.RawViewWalker()?;
+            for _ in 0..64 {
+                anyhow::ensure!(!e.CurrentIsPassword()?.as_bool(), "Protected target");
+                if e.CurrentControlType()? == UIA_DocumentControlTypeId {
+                    let active = e.BuildUpdatedCache(&self.cache_req)?;
+                    anyhow::ensure!(
+                        self.automation.CompareElements(doc, &e)?.as_bool()
+                            && !active.CachedIsOffscreen()?.as_bool()
+                            && get_cached_string(&active, UIA_ValueValuePropertyId).as_deref()
+                                == Some(url)
+                            && GetForegroundWindow() == as_hwnd(hwnd),
+                        "Game target moved to another document"
+                    );
+                    return Ok(());
+                }
+                e = walker.GetParentElement(&e)?;
+            }
+            anyhow::bail!("Unable to verify game target")
+        }
+    }
+    pub fn game_row_changed(&self) -> Result<bool> {
+        let Some((tail, old)) = &self.move_tail else {
+            return Ok(false);
+        };
+        unsafe {
+            if tail.CurrentName()?.to_string() != *old {
+                return Ok(true);
+            }
+            let walker = self.automation.RawViewWalker()?;
+            Ok(walker.GetNextSiblingElement(tail).is_ok())
+        }
+    }
+    // Game-only observation. Flat snapshots cannot distinguish an ad frame from
+    // the active page. Preserve the actual COM element across observations.
+    pub fn game_document(&mut self) -> Result<UiSnapshot> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let window = window_info_from_hwnd(hwnd, true);
+            let exe = window.process_name.to_ascii_lowercase();
+            anyhow::ensure!(
+                matches!(
+                    exe.trim_end_matches(".exe"),
+                    "msedge" | "chrome" | "brave" | "firefox" | "opera" | "vivaldi" | "chromium"
+                ),
+                "Unsupported browser"
+            );
+            anyhow::ensure!(
+                !hwnd.0.is_null() && super::is_browser_process(&window.process_name),
+                "Foreground browser required"
+            );
+            let root = self.automation.ElementFromHandle(hwnd)?;
+            let walker = self.automation.RawViewWalker()?;
+            let cond = build_roles_condition(&self.automation, &["doc"])?;
+            let docs = root.FindAllBuildCache(TreeScope_Subtree, &cond, &self.cache_req)?;
+            let mut top = None;
+            for i in 0..docs.Length()? {
+                let doc = docs.GetElement(i)?;
+                if doc.CachedIsOffscreen()?.as_bool() {
+                    continue;
+                }
+                let mut p = doc.clone();
+                let mut nested = None;
+                for _ in 0..64 {
+                    p = walker.GetParentElement(&p)?;
+                    if self.automation.CompareElements(&p, &root)?.as_bool() {
+                        nested = Some(false);
+                        break;
+                    }
+                    if p.CurrentControlType()? == UIA_DocumentControlTypeId {
+                        nested = Some(true);
+                        break;
+                    }
+                }
+                super::register_game_root(
+                    &mut top,
+                    doc,
+                    nested.context("Unresolved document ancestry")?,
+                )?;
+            }
+            let doc = top.ok_or_else(|| anyhow!("Missing top-level document"))?;
+            if !self.game_doc.as_ref().is_some_and(|old| {
+                self.automation
+                    .CompareElements(old, &doc)
+                    .is_ok_and(|v| v.as_bool())
+            }) {
+                self.game_id += 1;
+                self.game_doc = Some(doc.clone());
+            }
+            let mut main = extract_node(&doc, 0, &window.rect)
+                .ok_or_else(|| anyhow!("Document not visible"))?
+                .0;
+            main.id = format!("page-{}", self.game_id);
+            let mut nodes = vec![main];
+            let req = build_cache_request(&self.automation)?;
+            req.SetTreeScope(TreeScope_Subtree)?;
+            let cached = doc.BuildUpdatedCache(&req)?;
+            let mut stack = vec![(cached, true)];
+            self.move_tail = None;
+            let mut following = 0;
+            let mut visited = 0;
+            while let Some((elem, root)) = stack.pop() {
+                visited += 1;
+                anyhow::ensure!(visited <= 6000, "Oversized game tree");
+                if !root {
+                    if elem.CachedControlType()? == UIA_DocumentControlTypeId {
+                        continue;
+                    }
+                    if elem.CachedControlType()? == UIA_TextControlTypeId
+                        && !elem.CachedIsPassword()?.as_bool()
+                    {
+                        let name = elem.CachedName()?.to_string();
+                        if name.ends_with('.') && name.trim_end_matches('.').parse::<u16>().is_ok()
+                        {
+                            following = 2;
+                        } else if following > 0 {
+                            following -= 1;
+                            self.move_tail = Some((elem.clone(), name.clone()));
+                        }
+                        // Preserve non-interactive SAN history when the move list scrolls.
+                        if elem.CachedIsOffscreen()?.as_bool()
+                            && !name.is_empty()
+                            && name.len() <= 16
+                        {
+                            nodes.push(UiNode {
+                                role: "history".into(),
+                                name,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    if let Some((n, _)) = extract_node(&elem, nodes.len(), &window.rect) {
+                        anyhow::ensure!(
+                            !n.is_protected && n.dialog_title.is_none(),
+                            "Dialog or protected field"
+                        );
+                        nodes.push(n);
+                    }
+                }
+                if let Ok(children) = elem.GetCachedChildren() {
+                    for i in (0..children.Length()?).rev() {
+                        stack.push((children.GetElement(i)?, false));
+                    }
+                }
+            }
+            let fresh = doc.BuildUpdatedCache(&self.cache_req)?;
+            anyhow::ensure!(
+                GetForegroundWindow() == hwnd
+                    && !fresh.CachedIsOffscreen()?.as_bool()
+                    && get_cached_string(&fresh, UIA_ValueValuePropertyId) == nodes[0].value,
+                "Document changed during observation"
+            );
+            Ok(UiSnapshot {
+                window,
+                nodes,
+                ..Default::default()
+            })
+        }
+    }
     pub fn new() -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_err() {
@@ -94,6 +288,7 @@ impl Backend {
         let cache_req = build_cache_request(&automation)?;
         Ok(Self {
             element_cache: HashMap::new(),
+            game_doc: None, game_id: 0, move_tail:None,
             woken_hwnds: HashSet::new(),
             cache_req,
             automation,

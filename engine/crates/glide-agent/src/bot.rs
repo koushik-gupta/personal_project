@@ -943,8 +943,18 @@ impl Game {
         }
         let grid = if delta.is_none() {Some(read_grid(s,self.rect)?)} else {None};
         let agrees = |b: &Board| match delta {
-            Some(mask) => changed_squares(&self.board,b,self.color)==mask,
-            None => grid.as_ref().is_some_and(|g|matches_grid(b,self.color,g)),
+            Some(mask) => {
+                let expected = changed_squares(&self.board, b, self.color);
+                if expected == mask {
+                    return true;
+                }
+                // Tolerate extra highlight/border bits cleared from the previous move,
+                // as long as every moved square actually changed and noise is bounded.
+                expected != 0
+                    && (expected & mask) == expected
+                    && (mask & !expected).count_ones() <= 4
+            }
+            None => grid.as_ref().is_some_and(|g| matches_grid(b, self.color, g)),
         };
         if !agrees(&board) {
             let reply=unique_matching_reply(&board,agrees)?;

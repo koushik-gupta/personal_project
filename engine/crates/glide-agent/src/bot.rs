@@ -797,6 +797,7 @@ impl Game {
         x: i32,
         y: i32,
         promotion: Option<&str>,
+        after_source_click: bool,
     ) -> Result<()> {
         let old_rect = self.rect;
         let s = self.read(uia).await?;
@@ -808,10 +809,14 @@ impl Game {
             active(&s) && orientation(&s,self.rect,&self.board,Some(self.color))? == self.color,
             "Board state changed"
         );
-        ensure!(
-            self.update(&s).is_some_and(|(_, m, _)| m == self.moves),
-            "Position changed before input"
-        );
+        // After clicking the source square, Chess.com draws a selection highlight and
+        // legal-move dots that break strict pixel-grid matching for imported/image positions.
+        if !(after_source_click && (self.imported || !has_rows(&s))) {
+            ensure!(
+                self.update(&s).is_some_and(|(_, m, _)| m == self.moves),
+                "Position changed before input"
+            );
+        }
         if let Some(piece) = promotion {
             ensure!(
                 picker(&s, piece, self.rect) == Some((x, y)),
@@ -863,7 +868,7 @@ impl Game {
             );
             let uci = display_uci_move(&self.board, m).to_string();
             promotion = promotion_name(&uci);
-            for pair in uci.as_bytes()[..4].chunks_exact(2) {
+            for (idx, pair) in uci.as_bytes()[..4].chunks_exact(2).enumerate() {
                 let (mut f, mut r) = ((pair[0] - b'a') as i32, (b'8' - pair[1]) as i32);
                 if self.color == Color::Black {
                     f = 7 - f;
@@ -878,7 +883,7 @@ impl Game {
                         "Cancelled by user"
                     )
                 }
-                self.tap(uia, x, y, None).await?;
+                self.tap(uia, x, y, None, idx == 1).await?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
             expected.play_unchecked(m);
@@ -899,7 +904,17 @@ impl Game {
                 "No verified reply; no replay"
             );
             let verify = Instant::now();
-            let s = self.read(uia).await?;
+            let mut s = self.read(uia).await?;
+            if !rescanned && started.elapsed()>Duration::from_millis(1100) {
+                let check = if self.imported {None} else {self.update(&s)};
+                if check.as_ref().is_none_or(|(_,m,_)|m.len()<=required) {
+                    self.guard()?;
+                    let full=observe(uia,&self.cfg,self.hwnd,true).await?;
+                    ensure!(binding(&full)?==self.binding && !self.cfg.is_app_excluded(&full.window.process_name,&full.window.title),"recovery.binding_changed");
+                    rescanned=true;
+                    s = full;
+                }
+            }
             let mut progress=if self.imported {None} else {self.update(&s)};
             if progress.as_ref().is_none_or(|(_,m,_)|m.len()<=self.moves.len()) && (self.imported || !has_rows(&s)) {
                 if let Some(candidate)=self.visual_progress(&s,mv,&expected) {
@@ -910,13 +925,6 @@ impl Game {
                         progress=Some(candidate);
                     }
                 }
-            }
-            if !rescanned && started.elapsed()>Duration::from_millis(1100) && progress.as_ref().is_none_or(|(_,m,_)|m.len()<=required){
-                self.guard()?;
-                let full=observe(uia,&self.cfg,self.hwnd,true).await?;
-                ensure!(binding(&full)?==self.binding && !self.cfg.is_app_excluded(&full.window.process_name,&full.window.title),"recovery.binding_changed");
-                rescanned=true;
-                continue;
             }
             if !self.imported && progress.is_none() && (mv.is_none()||observed_own.is_some()) && full_history(&s).is_some(){
                 drop(ponder);
@@ -962,7 +970,7 @@ impl Game {
                 } else if let Some(piece) = promotion
                     && let Some((x, y)) = picker(&s, piece, self.rect)
                 {
-                    self.tap(uia, x, y, Some(piece)).await?;
+                    self.tap(uia, x, y, Some(piece), false).await?;
                     promotion = None;
                 }
             }

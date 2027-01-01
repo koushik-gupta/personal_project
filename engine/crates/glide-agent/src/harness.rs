@@ -1086,6 +1086,12 @@ impl AgentHarness {
             if route != Route::Desktop {
                 game_mode = Some(route);
             }
+            if route == Route::Ignore {
+                // Unrelated/ambient speech on a human/unknown chess page: silent no-op (0 cloud calls, no error).
+                self.live_status.write().activity = Activity::Idle;
+                final_summary.clear();
+                break;
+            }
             if route == Route::Deny
                 && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
                 && !crate::local::is_scroll_command(&input.text)
@@ -2402,13 +2408,25 @@ impl AgentHarness {
             }
 
             // A failed/uncertain game must never cross the provider boundary.
-            if crate::bot::route(&input.text,last_snap.as_ref())!=crate::bot::Route::Desktop {
-                final_summary="Chess assistance requires a verified computer opponent.".into();
-                break;
+            match crate::bot::route(&input.text, last_snap.as_ref()) {
+                crate::bot::Route::Ignore => {
+                    final_summary.clear();
+                    break;
+                }
+                crate::bot::Route::Desktop => {}
+                _ => {
+                    final_summary = "Chess assistance requires a verified computer opponent.".into();
+                    break;
+                }
             }
 
-            // Nothing local matched, so the model is next. Let the sentence end first.
-            if cfg.saves_model_requests() && !input.is_final {
+            // Hold streaming partials before calling the cloud model when on any chess page
+            // or when a short navigation prefix ("Open", "Go to", "Click") hasn't named its target yet.
+            let hold_partial = !input.is_final
+                && (cfg.saves_model_requests()
+                    || crate::bot::classify_page(last_snap.as_ref()) != crate::bot::PageKind::None
+                    || crate::bot::is_ambiguous_nav_prefix(&input.text));
+            if hold_partial {
                 self.live_status.write().activity = Activity::Watching;
                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4)).await {
                     PendingSpeechWake::Cancelled => {}

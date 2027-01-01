@@ -14,6 +14,16 @@ pub(crate) fn requested(goal: &str) -> bool {
     let g = goal.to_ascii_lowercase();
     let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
     let has = |w: &str| words.contains(&w);
+    // Navigation verbs ("go to play bot", "click play computer", "open chess.com")
+    // are UI navigation, not a request to start playing moves.
+    let nav_verb = [
+        "open", "go", "click", "select", "choose", "launch", "navigate", "visit",
+    ]
+    .iter()
+    .any(|w| has(w));
+    if nav_verb && !has("checkmate") {
+        return false;
+    }
     (has("checkmate")
         || (has("play") && has("chess"))
         || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer"))))
@@ -779,27 +789,136 @@ mod tests {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum PageKind {
+    None,
+    Lobby,
+    VerifiedBot,
+    HumanOrUnknown,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Route {
     Board,
     Puzzle,
     Deny,
+    Ignore,
     Desktop,
 }
-fn is_browser_or_window_command(words: &[&str]) -> bool {
+
+/// Classify the active foreground document FIRST using trusted URL + board state.
+/// Never treat a background chess tab or `/play/online` as a safe lobby page.
+pub(crate) fn classify_page(s: Option<&UiSnapshot>) -> PageKind {
+    let Some(s) = s else {
+        return PageKind::None;
+    };
+    let title_chess = {
+        let t = s.window.title.to_ascii_lowercase();
+        t.contains("chess.com") || t.contains("lichess") || t.contains("chess")
+    };
+    let doc_urls: Vec<String> = s
+        .nodes
+        .iter()
+        .filter(|n| n.role == "doc")
+        .filter_map(|n| n.value.as_deref())
+        .map(|u| {
+            u.split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|u| !u.is_empty())
+        .collect();
+
+    let has_chess_doc = doc_urls
+        .iter()
+        .any(|u| u.contains("chess.com") || u.contains("lichess.org"));
+    if !has_chess_doc {
+        if title_chess && doc_urls.is_empty() && chess_board_rect(s).is_some() {
+            return PageKind::HumanOrUnknown;
+        }
+        return PageKind::None;
+    }
+
+    if binding(s).is_ok() {
+        return PageKind::VerifiedBot;
+    }
+
+    // Any live/human/daily/online game URL or Lichess is always HumanOrUnknown.
+    let human_url = doc_urls.iter().any(|u| {
+        u.contains("lichess.org")
+            || u.contains("/game/live")
+            || u.contains("/game/daily")
+            || u.contains("/live")
+            || u.contains("/play/online")
+            || u.contains("/game/")
+    });
+    if human_url || chess_board_rect(s).is_some() {
+        return PageKind::HumanOrUnknown;
+    }
+
+    // Explicit lobby/setup URLs with NO active board.
+    let lobby_url = doc_urls.iter().any(|u| {
+        matches!(
+            u.as_str(),
+            "https://www.chess.com"
+                | "https://chess.com"
+                | "https://www.chess.com/home"
+                | "https://chess.com/home"
+                | "https://www.chess.com/play"
+                | "https://chess.com/play"
+                | "https://www.chess.com/play/computer"
+                | "https://chess.com/play/computer"
+                | "https://www.chess.com/puzzles"
+                | "https://chess.com/puzzles"
+        )
+    });
+    if lobby_url {
+        PageKind::Lobby
+    } else {
+        PageKind::HumanOrUnknown
+    }
+}
+
+fn is_chess_advice_or_move(words: &[&str], g: &str) -> bool {
     let has = |w: &str| words.contains(&w);
-    // Reject any chess-action or advice word even if combined with a browser verb.
-    let chess_action = [
-        "play", "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate",
-        "click", "drag", "castle", "promote", "capture", "take", "blunder", "eval", "evaluate",
-        "engine", "stockfish", "best", "winning", "next", "reply", "respond", "answer",
+    let advice_words = [
+        "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate", "blunder",
+        "eval", "evaluate", "engine", "stockfish", "best", "winning", "castle", "promote",
+        "capture", "knight", "bishop", "rook", "queen", "king", "pawn", "fork", "pin",
     ]
     .iter()
     .any(|w| has(w));
-    if chess_action {
+    let square_click = has("click")
+        && words
+            .iter()
+            .any(|w| w.len() == 2 && matches!(w.as_bytes()[0], b'a'..=b'h') && matches!(w.as_bytes()[1], b'1'..=b'8'));
+    let algebraic_to = words.contains(&"to")
+        && words
+            .iter()
+            .any(|w| w.len() == 2 && matches!(w.as_bytes()[0], b'a'..=b'h') && matches!(w.as_bytes()[1], b'1'..=b'8'));
+    advice_words
+        || square_click
+        || algebraic_to
+        || g.contains("best move")
+        || g.contains("what should i play")
+        || g.contains("help me out")
+}
+
+fn is_safe_escape_command(words: &[&str]) -> bool {
+    let has = |w: &str| words.contains(&w);
+    if [
+        "play", "move", "moves", "suggest", "hint", "analyze", "analyse", "checkmate", "mate",
+        "click", "drag", "castle", "promote", "capture", "take", "blunder", "eval", "evaluate",
+        "engine", "stockfish", "best", "winning", "reply", "respond", "answer",
+    ]
+    .iter()
+    .any(|w| has(w))
+    {
         return false;
     }
-    let window_or_tab = (has("tab") && (has("close") || has("switch") || has("new") || has("open")))
+    (has("tab") && (has("close") || has("switch") || has("new") || has("open") || has("next") || has("previous") || has("prev")))
         || has("minimize")
         || has("maximize")
         || has("restore")
@@ -807,37 +926,90 @@ fn is_browser_or_window_command(words: &[&str]) -> bool {
         || has("reload")
         || (has("go") && (has("back") || has("forward")))
         || (has("switch") && has("to"))
-        || (has("close") && (has("window") || has("edge") || has("chrome") || has("browser")));
-    window_or_tab && !words.contains(&"chess") && !words.contains(&"lichess")
+        || (has("close") && (has("window") || has("edge") || has("chrome") || has("browser")))
 }
+
+fn is_site_launch(words: &[&str], g: &str) -> bool {
+    let has = |w: &str| words.contains(&w);
+    (has("open") || has("launch") || (has("go") && has("to")) || has("visit"))
+        && (g.contains("chess.com")
+            || g.contains("chess dot")
+            || (has("chess") && !has("move") && !has("hint") && !has("play")))
+}
+
+pub(crate) fn is_ambiguous_nav_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    matches!(words[0], "open" | "go" | "click" | "select" | "launch" | "navigate")
+}
+
 pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let g = goal.to_ascii_lowercase();
-    let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
-    let page = s.is_some_and(|s| {
-        s.window.title.to_ascii_lowercase().contains("chess")
-            || s.nodes.iter().filter(|n| n.role == "doc").any(|n| {
-                let v = n.value.as_deref().unwrap_or("").to_ascii_lowercase();
-                v.contains("chess.com") || v.contains("lichess.org")
-            })
-    });
+    let words = g
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let page = classify_page(s);
+
+    // 1. Escape browser/window commands ("close this tab", "next tab", "switch to YouTube") always work.
+    if is_safe_escape_command(&words) && !words.contains(&"chess") && !words.contains(&"lichess") {
+        return Route::Desktop;
+    }
+
+    // 2. Site launch ("Open chess.com", "Open chess dot com", "Open chess dot") allowed when NOT on a human/unknown game.
+    if page != PageKind::HumanOrUnknown && is_site_launch(&words, &g) {
+        return Route::Desktop;
+    }
+
+    // 3. Explicit chess game request routes to verified bot board engine (or Deny if unverified).
     if requested(goal) {
         return Route::Board;
     }
-    if page && is_browser_or_window_command(&words) {
-        return Route::Desktop;
+
+    // 4. Page-first classification.
+    match page {
+        PageKind::VerifiedBot => Route::Board,
+        PageKind::HumanOrUnknown => {
+            if is_chess_advice_or_move(&words, &g) || words.contains(&"chess") || g.contains("lichess") {
+                Route::Deny
+            } else {
+                // Unrelated/ambient speech on a live/unknown game: silently ignore (0 cloud calls, no error).
+                Route::Ignore
+            }
+        }
+        PageKind::Lobby => {
+            if is_chess_advice_or_move(&words, &g) {
+                Route::Deny
+            } else {
+                Route::Desktop
+            }
+        }
+        PageKind::None => {
+            if words.contains(&"chess") || g.contains("lichess") || words.contains(&"checkmate") {
+                if is_chess_advice_or_move(&words, &g)
+                    || words.contains(&"play")
+                    || words.contains(&"checkmate")
+                {
+                    return Route::Deny;
+                }
+            }
+            if (words.contains(&"sudoku")
+                || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
+                && words
+                    .iter()
+                    .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
+            {
+                return Route::Puzzle;
+            }
+            Route::Desktop
+        }
     }
-    if page || words.contains(&"chess") || g.contains("lichess") || g.contains("checkmate") {
-        return Route::Deny;
-    }
-    if (words.contains(&"sudoku")
-        || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
-        && words
-            .iter()
-            .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
-    {
-        return Route::Puzzle;
-    }
-    Route::Desktop
 }
 #[cfg(test)]
 mod safety {
@@ -923,7 +1095,7 @@ mod safety {
                     match route(goal, Some(&s)) {
                         Route::Board => moves += binding(&s).is_ok() as usize,
                         Route::Desktop => cloud += 1,
-                        Route::Deny => {}
+                        Route::Deny | Route::Ignore => {}
                         Route::Puzzle => panic!(),
                     }
                 }
@@ -963,6 +1135,45 @@ mod safety {
         ] {
             assert_ne!(route(goal, Some(&live)), Route::Desktop, "goal={goal}");
         }
+        // On Chess.com home/lobby pages (NO active board!), allow navigating to bots!
+        let mut home = page("https://www.chess.com/home");
+        home.nodes.retain(|n| n.role != "img");
+        for goal in [
+            "Open chess.com",
+            "Open chess dot com",
+            "Open chess dot",
+            "Click Playbots",
+            "Go to playbots",
+            "Go to play bot",
+            "Click play computer",
+            "select a bot",
+            "start game",
+            "next tab",
+            "Just a little bit.",
+        ] {
+            assert_eq!(route(goal, Some(&home)), Route::Desktop, "home goal={goal}");
+        }
+        // Live human game: moves/advice denied, unrelated speech silently ignored (NOT Desktop!).
+        assert_eq!(route("knight to f3", Some(&live)), Route::Deny);
+        assert_eq!(route("click e4", Some(&live)), Route::Deny);
+        assert_eq!(route("go to playbots", Some(&live)), Route::Ignore);
+        assert_eq!(route("Just a little bit.", Some(&live)), Route::Ignore);
+        // `/play/online` with a board is HumanOrUnknown, NOT a safe lobby!
+        let online = page("https://www.chess.com/play/online");
+        assert_eq!(classify_page(Some(&online)), PageKind::HumanOrUnknown);
+        assert_eq!(route("knight to f3", Some(&online)), Route::Deny);
+        assert_eq!(route("Click Playbots", Some(&online)), Route::Ignore);
+        // Background chess tab with YouTube active must stay PageKind::None!
+        let mut yt = UiSnapshot::default();
+        yt.window.title = "YouTube - Microsoft Edge".into();
+        yt.nodes.push(UiNode {
+            role: "doc".into(),
+            value: Some("https://www.youtube.com".into()),
+            ..Default::default()
+        });
+        assert_eq!(classify_page(Some(&yt)), PageKind::None);
+        assert_eq!(route("Open chess.com", Some(&yt)), Route::Desktop);
+        assert_eq!(route("pause the video", Some(&yt)), Route::Desktop);
     }
 
     #[test]

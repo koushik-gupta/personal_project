@@ -1552,6 +1552,8 @@ impl Game {
         );
         let mut events = self.signal.as_ref().map(|s| s.subscribe());
         let mut promotion = None;
+        let mut promo_dest: Option<(i32, i32)> = None;
+        let mut promo_clicked = false;
         ensure!(
             mv.is_some() || self.board.side_to_move() != self.color,
             "No legal local response"
@@ -1578,6 +1580,9 @@ impl Game {
                 }
                 let x = self.rect.left + (2 * f + 1) * self.rect.width() / 16;
                 let y = self.rect.top + (2 * r + 1) * self.rect.height() / 16;
+                if idx == 1 && promotion.is_some() {
+                    promo_dest = Some((x, y));
+                }
                 self.guard()?;
                 if let Some(c) = cursor {
                     ensure!(
@@ -1701,12 +1706,35 @@ impl Game {
                 }
                 return Ok((s, Some(false)));
             }
-            if let Some(piece) = promotion
-                && let Some((x, y)) = picker(&s, piece, self.rect)
-            {
-                self.tap(uia, x, y, Some(piece), true).await?;
-                promotion = None;
-                continue;
+            if let Some(piece) = promotion {
+                if let Some((x, y)) = picker(&s, piece, self.rect) {
+                    self.tap(uia, x, y, Some(piece), true).await?;
+                    promotion = None;
+                    continue;
+                }
+                // Pixel-only board fallback: when a vertical promotion picker popup
+                // (4+ changed squares in one file) opens for a queen promotion without
+                // exposed UIA buttons, click the promotion destination square (Queen).
+                if piece == "queen"
+                    && !promo_clicked
+                    && let Some((px, py)) = promo_dest
+                    && let Some(base) = self.baseline.as_ref()
+                    && let Some(frame) = BoardFrame::capture(&s, self.rect)
+                    && promotion_picker_column(base.changes(&frame))
+                {
+                    tracing::info!(
+                        piece,
+                        x = px,
+                        y = py,
+                        mask = format_args!("{:016x}", base.changes(&frame)),
+                        "Clicking queen promotion destination square"
+                    );
+                    self.tap(uia, px, py, None, true).await?;
+                    promo_clicked = true;
+                    promotion = None;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    continue;
+                }
             }
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
@@ -1843,11 +1871,20 @@ fn promotion_name(uci: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+fn promotion_picker_column(mask: u64) -> bool {
+    (0..8).any(|col| {
+        let file_mask = 0x0101_0101_0101_0101u64 << col;
+        let count = (mask & file_mask).count_ones();
+        count >= 4 && (mask & !file_mask) == 0
+    })
+}
+
 fn picker(s: &UiSnapshot, piece: &str, r: Rect) -> Option<(i32, i32)> {
     let mut matches = s.nodes.iter().filter(|n| {
         n.is_enabled
-            && n.role == "btn"
-            && n.name.eq_ignore_ascii_case(&format!("Promote to {piece}"))
+            && matches!(n.role.as_str(), "btn" | "button")
+            && (n.name.eq_ignore_ascii_case(&format!("Promote to {piece}"))
+                || n.name.eq_ignore_ascii_case(piece))
             && r.contains_point(n.rect.center().0, n.rect.center().1)
     });
     let p = matches.next()?.rect.center();
@@ -1863,6 +1900,9 @@ fn promotion_choices() {
     ] {
         assert_eq!(promotion_name(m), Some(p))
     }
+    assert!(promotion_picker_column(0x0000_0008_0808_0808));
+    assert!(!promotion_picker_column(0x0000_0000_0000_0808));
+    assert!(!promotion_picker_column(0x0000_0008_0808_0818));
 }
 #[cfg(test)]
 mod tests {

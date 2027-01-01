@@ -312,11 +312,21 @@ impl UiaEngine {
     async fn observe_game(&self, _reset:bool) -> Result<UiSnapshot> {
         #[cfg(windows)]
         {
-            let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(UiaCommand::GameDocument(_reset,reply))
-                .map_err(|_| anyhow!("UIA disconnected"))?;
-            Self::await_reply(rx, "game_document", Duration::from_millis(1800)).await
+            let mut reset = _reset;
+            let mut retried = false;
+            loop {
+                let (reply, rx) = oneshot::channel();
+                self.tx.send(UiaCommand::GameDocument(reset, reply))
+                    .map_err(|_| anyhow!("UIA disconnected"))?;
+                let result = Self::await_reply(rx, "game_document", Duration::from_millis(1800)).await;
+                if retried || !result.as_ref().is_err_and(element_unavailable) {
+                    return result;
+                }
+                tracing::debug!("UIA element replaced during repaint, reacquiring game");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                retried = true;
+                reset = true;
+            }
         }
         #[cfg(not(windows))]
         anyhow::bail!("Verified browser game documents require Windows")
@@ -993,4 +1003,120 @@ fn game_frame_isolation() {
     register_game_root(&mut root, "embedded computer game", true).unwrap();
     assert_eq!(root, Some("live"));
     assert!(register_game_root(&mut root, "other", false).is_err());
+}
+
+#[cfg(windows)]
+fn element_unavailable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code().0 as u32 == 0x80040201)
+}
+
+// Only discard peripheral controls when the focused playing surface is known.
+// Use the whole accessible grid, never just the selected cell.
+#[cfg(any(windows, test))]
+fn focused_game_bounds(nodes: &[UiNode]) -> Option<Rect> {
+    let mut focused = nodes.iter().filter(|n| n.has_focus);
+    let n = focused.next()?;
+    if focused.next().is_some() || n.is_protected || n.dialog_title.is_some()
+        || matches!(n.role.as_str(), "doc" | "win") {
+        return None;
+    }
+    let cell = |n: &UiNode| {
+        let name = n.name.to_ascii_lowercase();
+        name.starts_with("row ") && name.contains("column")
+    };
+    let mut bounds = n.rect;
+    if cell(n) {
+        let mut count = 0;
+        for node in nodes.iter().filter(|node| cell(node)) {
+            count += 1;
+            if node.rect.is_empty() { return None; }
+            bounds.left = bounds.left.min(node.rect.left);
+            bounds.top = bounds.top.min(node.rect.top);
+            bounds.right = bounds.right.max(node.rect.right);
+            bounds.bottom = bounds.bottom.max(node.rect.bottom);
+        }
+        return (count == 81).then_some(bounds);
+    }
+    if matches!(n.role.as_str(), "edit" | "btn") {
+        return None;
+    }
+    ((225..=2400).contains(&bounds.width()) && (bounds.width()-bounds.height()).abs() <= 20)
+        .then_some(bounds)
+}
+
+// A document in a flat host snapshot needs real UIA ancestry before use.
+// Only the ancestry-verified root has an internal page ID.
+#[cfg(any(windows, test))]
+fn scope_game_nodes(window: &WindowInfo, nodes: &mut Vec<UiNode>) -> Result<bool> {
+    let mut document = false;
+    let bounds = focused_game_bounds(nodes);
+    let mut blocked = false;
+    nodes.retain(|n| {
+        let dialog = n.dialog_title.is_some();
+        let modal = n.role == "win" || n.layer == Some(crate::types::UiLayer::Dialog);
+        let root = n.role == "doc" && n.id.starts_with("page-");
+        let doc = n.role == "doc" && !root;
+        if !(doc || n.is_protected || dialog || modal) { return true; }
+        let outside = !n.has_focus && !n.rect.is_empty()
+            && bounds.is_some_and(|r: Rect| !r.intersects(&n.rect));
+        let deny = root || modal || (n.is_protected && dialog) || ((n.is_protected || dialog) && !outside);
+        tracing::info!(hwnd=window.hwnd, process=%window.process_name, class=%window.class_name,
+            is_protected=n.is_protected, dialog_title=dialog, role=%n.role, modal, outside, deny,
+            "Game UIA scope");
+        blocked |= deny;
+        document |= doc && !outside;
+        false
+    });
+    anyhow::ensure!(!blocked, "Protected field or dialog on the game surface");
+    Ok(document)
+}
+
+#[test]
+fn game_scope_preserves_privacy_and_ignores_peripheral_chrome() {
+    let window = WindowInfo::default();
+    let board = UiNode {
+        rect: Rect { left: 50, top: 50, right: 500, bottom: 500 },
+        role: "pane".into(), has_focus: true, ..Default::default()
+    };
+    let outside = Rect { left: 510, top: 50, right: 620, bottom: 100 };
+    let password = UiNode { rect: outside, is_protected: true, ..Default::default() };
+    let banner = UiNode { rect: outside, dialog_title: Some("banner".into()), ..Default::default() };
+    let ad = UiNode { rect: outside, role: "doc".into(), ..Default::default() };
+    let mut nodes = vec![board.clone(), ad.clone(), password.clone(), banner.clone()];
+    assert!(!scope_game_nodes(&window, &mut nodes).unwrap());
+    assert_eq!(nodes.len(), 1);
+    nodes.push(UiNode { rect: board.rect, ..ad });
+    assert!(scope_game_nodes(&window, &mut nodes).unwrap());
+    for suspect in [
+        UiNode { rect: board.rect, ..banner.clone() },
+        UiNode { rect: board.rect, ..password.clone() },
+        UiNode { has_focus: true, ..password.clone() },
+        UiNode { rect: Rect::default(), ..password.clone() },
+        UiNode { is_protected: true, ..banner.clone() },
+        UiNode { layer: Some(crate::types::UiLayer::Dialog), ..banner },
+    ] {
+        assert!(scope_game_nodes(&window, &mut vec![board.clone(), suspect]).is_err());
+    }
+    assert!(scope_game_nodes(&window, &mut vec![password]).is_err());
+}
+
+#[test]
+fn game_scope_uses_all_accessible_cells_even_when_focus_is_a_button() {
+    let mut nodes = (0..81).map(|i| {
+        let left = (i % 9) * 40;
+        let top = (i / 9) * 40;
+        UiNode {
+            role: "btn".into(), name: format!("Row {} Column {}", i / 9 + 1, i % 9 + 1),
+            has_focus: i == 0, rect: Rect { left, top, right: left + 40, bottom: top + 40 },
+            ..Default::default()
+        }
+    }).collect::<Vec<_>>();
+    assert_eq!(focused_game_bounds(&nodes).unwrap().right, 360);
+    nodes.push(UiNode {
+        is_protected: true, rect: nodes[80].rect, ..Default::default()
+    });
+    assert!(scope_game_nodes(&WindowInfo::default(), &mut nodes).is_err());
+    nodes.pop();
+    assert!(focused_game_bounds(&nodes).is_none());
 }

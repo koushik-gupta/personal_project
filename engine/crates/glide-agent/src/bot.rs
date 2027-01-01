@@ -103,17 +103,59 @@ fn read_grid(page: &UiSnapshot, r: Rect) -> Option<Grid> {
     if page.is_excluded_window || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
         return None;
     }
-    let f = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Region {
-        left:r.left, top:r.top, width:r.width(), height:r.height(),
-    }).ok()?;
-    if (f.orig_left,f.orig_top,f.orig_width,f.orig_height)!=(r.left,r.top,r.width(),r.height()) {
+    let capture = || {
+        let f = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Region {
+            left:r.left, top:r.top, width:r.width(), height:r.height(),
+        }).ok()?;
+        if (f.orig_left,f.orig_top,f.orig_width,f.orig_height)!=(r.left,r.top,r.width(),r.height())
+            || glide_cursor::foreground_window_rect()?.0 != page.window.hwnd {
+            return None;
+        }
+        tracing::info!(bytes_captured=f.bgra.len(),"local chess crop");
+        Some(f)
+    };
+    let f = capture()?;
+    let sampled = Instant::now();
+    let (w, h) = (f.width as usize, f.height as usize);
+    let (grid, marginal) = scan_grid(&f.bgra, w, h)?;
+    if marginal == 0 {
+        return Some(grid);
+    }
+    // Only borderline crops need another observation. Keep the usual single capture.
+    // Give the compositor one refresh before comparing otherwise identical crops.
+    std::thread::sleep(Duration::from_millis(17).saturating_sub(sampled.elapsed()));
+    let next = capture()?;
+    if next.width != f.width || next.height != f.height || next.bgra.len() != f.bgra.len()
+        || !settled(&f.bgra, &next.bgra, w, h, marginal) {
         return None;
     }
-    tracing::info!(bytes_captured=f.bgra.len(),"local chess crop");
-    classify_grid(&f.bgra, f.width as usize, f.height as usize)
+    classify_grid(&next.bgra, w, h).filter(|next| next.occupied == grid.occupied)
+}
+
+fn settled(a: &[u8], b: &[u8], w: usize, h: usize, mut marginal: u64) -> bool {
+    while marginal != 0 {
+        let cell = marginal.trailing_zeros() as usize;
+        marginal &= marginal - 1;
+        let changed = (0..256).filter(|&i| {
+            let x = (cell % 8 * 24 + 4 + i % 16) * w / 192;
+            let y = (cell / 8 * 24 + 4 + i / 16) * h / 192;
+            let at = 4 * (y * w + x);
+            (at..at + 3).any(|j| a[j].abs_diff(b[j]) >= 12)
+        }).count();
+        if changed >= 12 {
+            tracing::info!(row=cell/8, col=cell%8, changed, "Chess square still moving");
+            return false;
+        }
+    }
+    true
 }
 
 fn classify_grid(pixels: &[u8], w: usize, h: usize) -> Option<Grid> {
+    scan_grid(pixels, w, h).map(|(grid, _)| grid)
+}
+
+fn scan_grid(pixels: &[u8], w: usize, h: usize) -> Option<(Grid, u64)> {
+    let mut marginal = 0u64;
     if w < 160 || h < 160 || pixels.len()!=w*h*4 {return None}
     let mut occupied = 0u64;
     let mut ink = [0i32;8];
@@ -133,10 +175,40 @@ fn classify_grid(pixels: &[u8], w: usize, h: usize) -> Option<Grid> {
             }
         }
         // Ignore isolated pixels, small selection marks and compression noise.
+        let spatial = samples;
         samples.sort_unstable();
         let spread=samples[250]-samples[5];
-        if spread<28 || outer_max-outer_min<25 {continue}
-        if spread<42 {return None}
+        let outer_diff = outer_max - outer_min;
+        if spread < 28 || outer_diff < 25 { continue; }
+        if spread < 42 {
+            marginal |= 1u64 << cell;
+            // A piece extends through the center and into the surrounding band.
+            // Estimate the square color at its perimeter, away from the piece.
+            let mut border = [0; 60];
+            let mut len = 0;
+            for (i, &v) in spatial.iter().enumerate() {
+                if matches!(i % 16, 0 | 15) || matches!(i / 16, 0 | 15) {
+                    border[len] = v;
+                    len += 1;
+                }
+            }
+            border.sort_unstable();
+            let mut core = 0;
+            let mut band = 0;
+            for (i, &v) in spatial.iter().enumerate() {
+                let x = i % 16;
+                let y = i / 16;
+                if (v - border[30]).abs() * 2 < spread { continue; }
+                if (4..12).contains(&x) && (4..12).contains(&y) {
+                    core += 1;
+                } else if (2..14).contains(&x) && (2..14).contains(&y) {
+                    band += 1;
+                }
+            }
+            let piece = core >= 12 && band >= 8;
+            tracing::info!(row, col, spread, outer_diff, piece, "Checking marginal chess square");
+            if !piece { continue; }
+        }
         occupied |= 1u64<<cell;
         // Compare the interior of pieces, rather than counting bright board
         // pixels as white pieces or requiring black squares to be black.
@@ -151,7 +223,7 @@ fn classify_grid(pixels: &[u8], w: usize, h: usize) -> Option<Grid> {
     }
     let contrast=ink[6]+ink[7]-ink[0]-ink[1];
     let side=if contrast>400 {Some(Color::White)} else if contrast < -400 {Some(Color::Black)} else {None};
-    Some(Grid{occupied,side})
+    Some((Grid{occupied,side}, marginal))
 }
 
 fn matches_grid(board:&Board, side:Color, grid:&Grid)->bool {
@@ -1220,6 +1292,37 @@ pub(crate) fn is_ambiguous_nav_prefix(text: &str) -> bool {
     matches!(words[0], "open" | "go" | "click" | "select" | "launch" | "navigate")
 }
 
+fn sudoku_intent(words: &[&str], page: Option<&UiSnapshot>) -> bool {
+    let visible = page.is_some_and(|s| {
+        s.window.title.to_ascii_lowercase().contains("sudoku")
+            || s.nodes.iter().any(|n| n.role == "doc"
+                && n.value.as_deref().is_some_and(|url| url.to_ascii_lowercase().contains("sudoku")))
+            || (s.nodes.iter().any(|n| n.name.to_ascii_lowercase().starts_with("notes"))
+                && s.nodes.iter().any(|n| n.name.to_ascii_lowercase().starts_with("mistakes"))
+                && s.nodes.iter().any(|n| n.name.to_ascii_lowercase().starts_with("row ")
+                    || (n.has_focus && n.rect.width() >= 225 && (n.rect.width()-n.rect.height()).abs() <= 20)))
+    });
+    if !(visible || words.contains(&"sudoku"))
+        || words.iter().any(|w| matches!(*w,"not"|"don"|"dont"|"never"|"stop"|"cancel"|"avoid"|"how"|"explain"|"without")) {
+        return false;
+    }
+    // Normalize regular verb forms independently of surrounding speech or page controls.
+    let action = words.iter().enumerate().any(|(i, w)| {
+        let stem = w.strip_suffix("ing").or_else(|| w.strip_suffix("ed"))
+            .or_else(|| w.strip_suffix('s')).unwrap_or(w).trim_end_matches('e');
+        if !matches!(stem, "solv" | "fill" | "complet" | "finish" | "play") {
+            return false;
+        }
+        // A named, unrelated object ("play music", "fill the form") belongs to desktop.
+        let object = &words[i + 1..];
+        object.is_empty()
+            || object.iter().any(|w| matches!(*w, "sudoku" | "puzzle" | "grid" | "board" | "cells" | "game"))
+            || object.iter().all(|w| matches!(*w, "this" | "it" | "that" | "now" | "please" | "in" | "for" | "me" | "uh"))
+    });
+    action || words.windows(2).any(|pair| matches!(pair, ["do", "this" | "the" | "sudoku"]))
+        && (words.contains(&"puzzle") || words.contains(&"sudoku"))
+}
+
 pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
     let g = goal.to_ascii_lowercase();
     let words = g.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
@@ -1239,12 +1342,7 @@ pub(crate) fn route(goal: &str, s: Option<&UiSnapshot>) -> Route {
         || has("analyse") || has("move") || (has("best") && has("move")) || g.contains("what should i play")) {
         return Route::Hint;
     }
-    if (words.contains(&"sudoku")
-        || s.is_some_and(|s| s.window.title.to_ascii_lowercase().contains("sudoku")))
-        && words
-            .iter()
-            .any(|w| matches!(*w, "solve" | "fill" | "play" | "finish"))
-    {
+    if sudoku_intent(&words, s) {
         return Route::Puzzle;
     }
     Route::Desktop
@@ -1434,5 +1532,54 @@ mod position_import {
         }
         let (x,y,size)=checkerboard(&data,480,420).unwrap();
         assert!(x.abs_diff(72)<6 && y.abs_diff(45)<6 && size.abs_diff(320)<6);
+    }
+}
+
+#[cfg(test)]
+mod game_observation_tests {
+    use super::*;
+
+    #[test]
+    fn settled_low_contrast_shapes_and_motion() {
+        for contrast in [28u8, 34, 41] {
+            let flat = vec![100u8; 192 * 192 * 4];
+            let mut data = flat.clone();
+            for (cell, x0, x1, y0, y1) in [
+                (0, 4, 7, 4, 9), (1, 10, 14, 10, 14), (2, 8, 16, 6, 18),
+                (3, 4, 20, 4, 20),
+            ] {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let at = 4 * (192 * y + cell * 24 + x);
+                        data[at..at+3].fill(100 + contrast);
+                    }
+                }
+            }
+            let (grid, mask) = scan_grid(&data,192,192).unwrap();
+            assert_eq!(grid.occupied, 1 << 2);
+            assert!(settled(&data,&data,192,192,mask));
+            assert!(!settled(&data,&flat,192,192,mask));
+        }
+    }
+
+    #[test]
+    fn sudoku_actions_in_context() {
+        let mut s=UiSnapshot::default();
+        s.window.title="Sudoku.com - Edge".into();
+        for goal in ["Click on New Game and, uh, start solving it.", "complete it", "do this puzzle",
+            "start solving", "fill it in", "play", "finish the puzzle", "start solving it for me please"] {
+            assert_eq!(route(goal,Some(&s)),Route::Puzzle,"{goal}");
+        }
+        for goal in ["don't solve it","close this tab","how do I solve it?", "stop solving","scroll down","do you like this puzzle?",
+            "play music", "fill the form", "complete the report"] {
+            assert_eq!(route(goal,Some(&s)),Route::Desktop,"{goal}");
+        }
+        assert_eq!(route("complete it",None),Route::Desktop);
+        s.window.title.clear();
+        s.nodes.push(glide_uia::UiNode{role:"doc".into(),value:Some("https://sudoku.com/".into()),..Default::default()});
+        assert_eq!(route("start solving",Some(&s)),Route::Puzzle);
+        s.nodes = ["Notes off", "Mistakes 0/3", "Row 1 Column 1"].map(|name|
+            glide_uia::UiNode { name: name.into(), ..Default::default() }).into();
+        assert_eq!(route("do this puzzle",Some(&s)),Route::Puzzle);
     }
 }

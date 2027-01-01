@@ -164,6 +164,7 @@ impl Backend {
         if !self.game_regions.is_empty(){
             match self.observe_game(true){
                 Ok(page)=>return Ok(page),
+                Err(e) if super::element_unavailable(&e) => return Err(e),
                 Err(_)=>{self.game_regions.clear();self.game_children.clear();}
             }
         }
@@ -175,29 +176,39 @@ impl Backend {
             let window = window_info_from_hwnd(hwnd, true);
             anyhow::ensure!(!hwnd.0.is_null() && !is_self_window(&window), "Game window required");
             let root = self.automation.ElementFromHandle(hwnd)?;
-            if !super::is_browser_process(&window.process_name) {
+            if self.automation.GetFocusedElement()?.CurrentIsPassword()?.as_bool() {
+                tracing::warn!(hwnd=window.hwnd, process=%window.process_name, is_protected=true,
+                    "Game observation blocked by focused password field");
+                anyhow::bail!("Protected game focus");
+            }
+            if !targeted && !super::is_browser_process(&window.process_name) {
                 // Native boards have no browser Document element. Bind the hit test to
                 // the live top-level window and keep its actual UIA controls.
                 let mut scratch = HashMap::new();
                 let mut page = capture_window_snapshot(&self.automation, &self.cache_req,
                     hwnd, 240, &mut scratch, &mut self.woken_hwnds)?;
-                anyhow::ensure!(GetForegroundWindow()==hwnd && !page.is_excluded_window &&
-                    !page.nodes.iter().any(|n| n.is_protected || n.dialog_title.is_some() || n.role=="doc"),
-                    "Private, embedded or obscured game");
-                if !self.game_doc.as_ref().is_some_and(|old|
-                    self.automation.CompareElements(old,&root).is_ok_and(|v|v.as_bool())) {
-                    self.game_id+=1;
+                anyhow::ensure!(GetForegroundWindow()==hwnd && !page.is_excluded_window,
+                    "Private game or foreground changed");
+                // A flat subtree can include the host window itself. Never mistake it
+                // for a dialog, or synthesize a native identity for a browser board.
+                page.nodes.retain(|n| n.role != "win" || !scratch.get(&n.id).is_some_and(|(elem, _)|
+                    self.automation.CompareElements(elem, &root).is_ok_and(|v| v.as_bool())));
+                if !super::scope_game_nodes(&window, &mut page.nodes)? {
+                    if !self.game_doc.as_ref().is_some_and(|old|
+                        self.automation.CompareElements(old,&root).is_ok_and(|v|v.as_bool())) {
+                        self.game_id+=1;
+                    }
+                    self.game_doc=Some(root);
+                    self.game_regions.clear();
+                    self.game_children.clear();
+                    self.move_tail=None;
+                    page.nodes.insert(0,UiNode{
+                        id:format!("page-{}",self.game_id),role:"doc".into(),
+                        value:Some(format!("native://{}",window.hwnd)),rect:window.rect,
+                        ..Default::default()
+                    });
+                    return Ok(page);
                 }
-                self.game_doc=Some(root);
-                self.game_regions.clear();
-                self.game_children.clear();
-                self.move_tail=None;
-                page.nodes.insert(0,UiNode{
-                    id:format!("page-{}",self.game_id),role:"doc".into(),
-                    value:Some(format!("native://{}",window.hwnd)),rect:window.rect,
-                    ..Default::default()
-                });
-                return Ok(page);
             }
             let walker = self.automation.RawViewWalker()?;
             let doc=if targeted{
@@ -289,6 +300,8 @@ impl Backend {
                 anyhow::ensure!(visited <= 6000, "Oversized game tree");
                 if !root {
                     if elem.CachedControlType()? == UIA_DocumentControlTypeId {
+                        tracing::debug!(hwnd=window.hwnd, process=%window.process_name,
+                            role="doc", "Skipping embedded game document");
                         continue;
                     }
                     let extracted = extract_node(&elem, nodes.len(), &window.rect);
@@ -317,10 +330,6 @@ impl Backend {
                         }
                     }
                     if let Some((n, _)) = extracted {
-                        anyhow::ensure!(
-                            !n.is_protected && n.dialog_title.is_none(),
-                            "Dialog or protected field"
-                        );
                         nodes.push(n);
                     }
                 }
@@ -330,6 +339,7 @@ impl Backend {
                     }
                 }
             }
+            super::scope_game_nodes(&window, &mut nodes)?;
             let fresh = doc.BuildUpdatedCache(&self.cache_req)?;
             anyhow::ensure!(
                 GetForegroundWindow() == hwnd

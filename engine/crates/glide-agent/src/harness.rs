@@ -789,6 +789,7 @@ impl AgentHarness {
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut local_board_started = false;
         let mut local_2048_failed = false;
+        let mut local_killer_failed = None;
         let mut game_mode=None;
         let mut progress = Progress::default();
         #[cfg(target_os = "linux")]
@@ -1093,12 +1094,28 @@ impl AgentHarness {
             let mut steer_notes: Vec<String> = Vec::new();
             use crate::bot::Route;
             let route = crate::bot::route(&input.text, last_snap.as_ref());
+            let killer_failed_here = last_snap.as_ref().is_some_and(|s|
+                local_killer_failed == Some((s.window.hwnd, fnv1a_64(s.window.title.as_bytes()), self.hub.intent_generation()))
+            );
+            let killer_surface = matches!(route, Route::Puzzle | Route::Desktop)
+                && last_snap.as_ref().is_some_and(|s| {
+                    crate::killer_sudoku::is_surface(s)
+                        || (!killer_failed_here && pinned_hwnd.is_none()
+                            && (round == 1 || route == Route::Puzzle)
+                            && !s.is_excluded_window
+                            && !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                            && !crate::bot::chess_surface(s) && !crate::game2048::is_surface(s)
+                            && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
+                            && crate::killer_sudoku::visual_surface(&input.text, s))
+                });
             if route != Route::Desktop {
                 game_mode = Some(route);
             }
             let navigation=last_snap.as_ref().filter(|s|crate::bot::chess_surface(s)).and_then(|_|crate::bot::navigation(&input.text));
-            let local_game = matches!(route, Route::Board | Route::Hint | Route::Puzzle);
+            let local_game = matches!(route, Route::Board | Route::Hint)
+                || (route == Route::Puzzle && !killer_surface && !killer_failed_here);
             if (local_game
+                || killer_surface
                 || navigation.is_some()
                 || last_snap.as_ref().is_some_and(crate::bot::chess_surface)
                 || last_snap.as_ref().is_some_and(crate::game2048::is_surface))
@@ -1183,6 +1200,45 @@ impl AgentHarness {
                     Err(e) => {
                         local_2048_failed = true;
                         tracing::info!(game_mode="changing_grid", local_eligible=false, reason=%e, "2048 local solver unavailable; falling through to planner");
+                    }
+                }
+            }
+            if pinned_hwnd.is_none()
+                && killer_surface
+                && !killer_failed_here
+                && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
+                && let Some(snap) = last_snap.as_ref()
+                && !snap.is_excluded_window
+                && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)
+                && crate::killer_sudoku::requested(&input.text, snap)
+            {
+                self.set_status_text("Reading Killer Sudoku");
+                let mut dispatched = false;
+                let result = tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => Err(anyhow::anyhow!("Cancelled")),
+                    Some(ev) = next_user_intent(steer_rx, &input) => {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_none() {
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        }
+                        continue 'planning;
+                    }
+                    result = crate::killer_sudoku::run(&self.executor, &self.hub, &providers, &cfg, snap, &mut dispatched, &mut model_calls_count) => result,
+                };
+                match result {
+                    Ok(summary) => {
+                        final_success = true;
+                        final_summary = summary;
+                        break;
+                    }
+                    Err(e) if dispatched || self.hub.is_cancelled() || self.hub.is_paused() => {
+                        final_summary = e.to_string();
+                        break;
+                    }
+                    Err(e) => {
+                        local_killer_failed = Some((snap.window.hwnd, fnv1a_64(snap.window.title.as_bytes()), self.hub.intent_generation()));
+                        tracing::info!(game_mode="killer_sudoku", local_eligible=false, reason=%e, "Killer Sudoku local solver unavailable; falling through to planner");
                     }
                 }
             }

@@ -1,6 +1,7 @@
 mod shapes;
 mod bot;
 mod game2048;
+mod killer_sudoku;
 pub mod games;
 #[cfg(target_os = "linux")]
 mod linux_board;

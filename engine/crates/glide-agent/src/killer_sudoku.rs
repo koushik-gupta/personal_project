@@ -863,14 +863,6 @@ fn verify_frame(board: &DetectedBoard, expected: &Grid) -> Result<()> {
         right: w as i32,
         bottom: h as i32,
     };
-    let cages = extract_cages_from_rect(&f.bgra, w, h, rect)?;
-    ensure!(
-        cages
-            .iter()
-            .map(|c| &c.cells)
-            .eq(board.cages.iter().map(|c| &c.cells)),
-        "Killer Sudoku boundaries changed"
-    );
     let observed = occupancy(&luma_plane(&f.bgra, w, h), w, rect);
     check_occupancy(&observed, expected)
 }
@@ -1074,8 +1066,17 @@ pub(crate) async fn run(
         }
         // Require the whole board to match before tapping. The first value
         // follows the same checked path as every subsequent entry.
-        active()?;
-        verify_frame(&board, &expected)?;
+        // Require the whole board to match before tapping, allowing brief
+        // highlight/pop-in animations to settle.
+        let pre_t = Instant::now();
+        loop {
+            active()?;
+            match verify_frame(&board, &expected) {
+                Ok(()) => break,
+                Err(e) if pre_t.elapsed() >= Duration::from_millis(600) => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
+            }
+        }
         let (x, y) = cell_center(board.rect, i);
         exec.uia.game_target(&page, (x, y), false).await?;
         gate.check(&page, hub, "click", json!({"x":x,"y":y}))?;

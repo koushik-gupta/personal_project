@@ -1273,8 +1273,12 @@ impl Game {
         if self.board.side_to_move() != self.color || drawn(&self.board, &self.history) {
             return None;
         }
-        if let Some(m) = self.predicted.take().filter(|m| self.board.is_legal(*m)) {
-            return Some(m);
+        if !crate::uci::available() {
+            if let Some(m) = self.predicted.take().filter(|m| self.board.is_legal(*m)) {
+                return Some(m);
+            }
+        } else {
+            self.predicted = None;
         }
         if let Some(mv) = crate::uci::best_move(&self.board, 80) {
             return Some(mv);

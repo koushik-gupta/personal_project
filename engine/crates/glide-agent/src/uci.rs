@@ -181,6 +181,11 @@ fn find_binary() -> Option<PathBuf> {
 static STATE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// True when an optional local UCI chess engine binary is available.
+pub(crate) fn available() -> bool {
+    BINARY.get_or_init(find_binary).is_some()
+}
+
 /// Queries an optional local UCI chess engine (e.g. Stockfish).
 /// Returns `None` cleanly if no binary is installed, if the engine fails, or if
 /// the returned move is illegal, letting `bot.rs` fall back to `search.rs`.

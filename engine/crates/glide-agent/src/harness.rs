@@ -1419,7 +1419,11 @@ impl AgentHarness {
                             }
                             continue 'planning;
                         }
-                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor)) => result,
+                        result = Box::pin(game.play(
+                            mv, &self.executor.uia,
+                            self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor),
+                            Some((&providers, &mut model_calls_count, &mut turn_images)),
+                        )) => result,
                     };
                     let elapsed = begin.elapsed().as_millis() as u64;
                     match result {

@@ -822,11 +822,22 @@ async fn transcribe(
         new_session: true,
     };
     *calls += 1;
+    tracing::info!(
+        harness_call = *calls,
+        cages = board.cages.len(),
+        "Starting Killer Sudoku transcription"
+    );
     let response = providers
         .send_turn(&cfg.provider, cfg.api(), &req, None)
         .await
         .map_err(|e| anyhow::anyhow!("Killer Sudoku vision read failed: {e}"))?;
-    parse_read(&response.raw_text, &mut board.cages)
+    let result = parse_read(&response.raw_text, &mut board.cages);
+    tracing::info!(
+        harness_call = *calls,
+        accepted = result.is_ok(),
+        "Finished Killer Sudoku transcription"
+    );
+    result
 }
 
 // Inspect only the body of each cell. A corner sum, selection tint or a single
@@ -854,32 +865,243 @@ fn occupancy(lum: &[i32], w: usize, rect: Rect) -> [bool; 81] {
     })
 }
 
-fn verify_frame(board: &DetectedBoard, expected: &Grid) -> Result<()> {
-    let f = glide_cursor::capture_raw_bgra_frame(ScreenResolution::P720, region(board.rect))?;
-    let (w, h) = (f.width as usize, f.height as usize);
-    let rect = Rect {
-        left: 0,
-        top: 0,
-        right: w as i32,
-        bottom: h as i32,
-    };
-    let observed = occupancy(&luma_plane(&f.bgra, w, h), w, rect);
-    check_occupancy(&observed, expected)
-}
+// Match the large center glyph independently of the cloud read and expected
+// solution. Use Classic Sudoku's 16x24 normalization and confidence margins,
+// with packed rows so checking the whole board stays cheap during playback.
+type Glyph = [u16; 24];
 
-fn check_occupancy(observed: &[bool; 81], expected: &Grid) -> Result<()> {
-    for (i, &d) in expected.iter().enumerate() {
-        let (r, c) = (i / 9 + 1, i % 9 + 1);
-        if observed[i] && d == 0 {
-            bail!("Unexpected entry at r{r}c{c}")
-        }
-        if !observed[i] && d != 0 {
-            bail!(
-                "No full-size digit at r{r}c{c} (expected {d}). The cell may be blank or in pencil mode"
-            )
+fn glyph(ink: &[u8], width: usize, cut: u8) -> Option<Glyph> {
+    let height = ink.len() / width;
+    let peak = *ink.iter().max()?;
+    if peak == 0 {
+        return None;
+    }
+    let threshold = (u16::from(peak) * u16::from(cut) / 6) as u8;
+    let on = |x: usize, y: usize| ink[y * width + x] > threshold;
+    let mut left = width;
+    let mut top = height;
+    let mut right = 0;
+    let mut bottom = 0;
+    for y in 0..height {
+        for x in 0..width {
+            if on(x, y) {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
         }
     }
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(std::array::from_fn(|row| {
+        let y = top + (2 * row + 1) * (bottom - top) / 48;
+        (0..16).fold(0, |bits, col| {
+            let x = left + (2 * col + 1) * (right - left) / 32;
+            (bits << 1) | u16::from(on(x, y))
+        })
+    }))
+}
+
+fn distance(a: &Glyph, b: &Glyph) -> u32 {
+    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+}
+
+fn classify(masks: &[Glyph; 3]) -> Result<u8> {
+    static TEMPLATES: std::sync::OnceLock<Vec<(usize, Glyph)>> = std::sync::OnceLock::new();
+    let templates = TEMPLATES.get_or_init(|| {
+        let mut out = Vec::new();
+        for bold in [false, true] {
+            if let Some(font) = glide_cursor::typography::inter(bold) {
+                for d in 1..=9 {
+                    for size in 12..=56 {
+                        let (m, alpha) = font.rasterize((b'0' + d) as char, size as f32);
+                        if let Some(shape) = glyph(&alpha, m.width, 3) {
+                            out.push((d as usize, shape))
+                        }
+                    }
+                }
+            }
+        }
+        out
+    });
+    let mut scores = [u32::MAX; 10];
+    for mask in masks {
+        for (digit, reference) in templates {
+            let distance = distance(mask, reference);
+            scores[*digit] = scores[*digit].min(distance);
+        }
+    }
+    let mut order = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    order.sort_unstable_by_key(|&d| scores[d]);
+    let best = order[0];
+    ensure!(
+        scores[best] <= 63 && scores[order[1]] >= scores[best] + 13,
+        "Uncertain digit (closest {best}, distances {scores:?})"
+    );
+    Ok(best as u8)
+}
+
+// Cache only identical normalized shapes within this invocation. A changed
+// value in an already occupied cell must be recognized afresh.
+#[derive(Default)]
+struct Reader {
+    cache: std::collections::HashMap<[Glyph; 3], u8>,
+}
+impl Reader {
+    fn read_values(&mut self, lum: &[i32], w: usize, rect: Rect) -> Result<Grid> {
+        let occupied = occupancy(lum, w, rect);
+        let mut grid = [0; 81];
+        let mut ink = Vec::new();
+        for i in 0..81 {
+            if !occupied[i] {
+                continue;
+            }
+            let (r, c) = (i / 9, i % 9);
+            let bg = cell_background_luma(lum, w, rect, r, c);
+            let x = |pct| rect.left as usize + (100 * c + pct) * rect.width() as usize / 900;
+            let y = |pct| rect.top as usize + (100 * r + pct) * rect.height() as usize / 900;
+            ink.clear();
+            for j in y(25)..y(80) {
+                for k in x(22)..x(78) {
+                    ink.push(lum[j * w + k].abs_diff(bg) as u8);
+                }
+            }
+            // Sample the antialiased edges as well as the solid stroke.
+            let mut masks = [[0; 24]; 3];
+            for (mask, cut) in masks.iter_mut().zip([2, 3, 4]) {
+                *mask = glyph(&ink, x(78) - x(22), cut)
+                    .with_context(|| format!("Missing digit at r{}c{}", r + 1, c + 1))?;
+            }
+            grid[i] = if let Some(&digit) = self.cache.get(&masks) {
+                digit
+            } else {
+                let digit = classify(&masks)
+                    .map_err(|e| anyhow::anyhow!("Unreadable r{}c{}: {e}", r + 1, c + 1))?;
+                self.cache.insert(masks, digit);
+                digit
+            };
+        }
+        Ok(grid)
+    }
+}
+
+fn check_values(observed: &Grid, expected: &Grid) -> Result<()> {
+    for (i, (&actual, &wanted)) in observed.iter().zip(expected).enumerate() {
+        ensure!(
+            actual == wanted,
+            "Board mismatch at r{}c{}: expected {wanted}, observed {actual} (0 means no full-size digit)",
+            i / 9 + 1,
+            i % 9 + 1
+        );
+    }
     Ok(())
+}
+
+// Keep the partition locked. Compare the printed corners on the same crop,
+// rather than inferring walls again under each selection animation.
+struct Frame {
+    values: Grid,
+    anchors: Vec<Glyph>,
+    selected: Option<usize>,
+}
+
+impl Reader {
+    fn frame(&mut self, board: &DetectedBoard) -> Result<Frame> {
+        let f = glide_cursor::capture_raw_bgra_frame(ScreenResolution::P720, region(board.rect))?;
+        let (w, h) = (f.width as usize, f.height as usize);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        };
+        let lum = luma_plane(&f.bgra, w, h);
+        let values = self.read_values(&lum, w, rect)?;
+        let bg: [i32; 81] =
+            std::array::from_fn(|i| cell_background_luma(&lum, w, rect, i / 9, i % 9));
+        let anchors = board
+            .cages
+            .iter()
+            .map(|c| {
+                let i = c.anchor();
+                let mut mark = [0u16; 24];
+                for (row, bits) in mark.iter_mut().enumerate() {
+                    let y = (100 * (i / 9) + row) * h / 900;
+                    for k in 0..16 {
+                        let x = (100 * (i % 9) + 2 * k) * w / 900;
+                        if (lum[y * w + x] - bg[i]).abs() >= 24 {
+                            *bits |= 1 << k;
+                        }
+                    }
+                }
+                mark
+            })
+            .collect();
+        let mut sorted = bg;
+        let median = *sorted.select_nth_unstable(40).1;
+        let mut highlights: [_; 81] = std::array::from_fn(|i| ((bg[i] - median).abs(), i));
+        highlights.sort_unstable();
+        let selected = (highlights[80].0 >= 30 && highlights[80].0 - highlights[79].0 >= 12)
+            .then_some(highlights[80].1);
+        Ok(Frame {
+            values,
+            anchors,
+            selected,
+        })
+    }
+
+    fn verify_frame(
+        &mut self,
+        board: &DetectedBoard,
+        reference: &Frame,
+        expected: &Grid,
+        target: Option<usize>,
+    ) -> Result<()> {
+        let current = self.frame(board)?;
+        compare_frames(&current, reference, expected, target)
+    }
+}
+
+fn compare_frames(
+    current: &Frame,
+    reference: &Frame,
+    expected: &Grid,
+    target: Option<usize>,
+) -> Result<()> {
+    check_values(&current.values, expected)?;
+    for (id, (a, b)) in reference.anchors.iter().zip(&current.anchors).enumerate() {
+        ensure!(distance(a, b) <= 63, "Cage {id} changed or board moved");
+    }
+    if let (Some(i), Some(j)) = (target, current.selected) {
+        ensure!(
+            i == j,
+            "Tap targeted r{}c{} but r{}c{} appears selected",
+            i / 9 + 1,
+            i % 9 + 1,
+            j / 9 + 1,
+            j % 9 + 1
+        );
+    }
+    Ok(())
+}
+
+// Retry observations only. Never repeat an uncertain tap or key.
+async fn settle(
+    active: &impl Fn() -> Result<()>,
+    mut probe: impl FnMut() -> Result<()>,
+    budget: Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        active()?;
+        match probe() {
+            Ok(()) => return Ok(()),
+            Err(e) if start.elapsed() >= budget => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
+        }
+    }
 }
 
 // Some canvases expose only a numeric fraction outside the board. Observe
@@ -978,7 +1200,7 @@ pub(crate) async fn run(
     providers: &ProviderEngine,
     cfg: &AppConfig,
     initial: &UiSnapshot,
-    dispatched: &mut bool,
+    stop_fallback: &mut bool,
     calls: &mut usize,
 ) -> Result<String> {
     let hwnd = initial.window.hwnd;
@@ -1021,18 +1243,36 @@ pub(crate) async fn run(
         .context("Missing game document")?;
     let mut board = capture_and_detect_board(hwnd, (!root.rect.is_empty()).then_some(root.rect))?;
     active()?;
-    let mut expected = transcribe(providers, cfg, &mut board, calls).await?;
+    // Once the local board is identified, a conflicting or stale read must
+    // stop the run. The harness uses this flag to suppress planner replay.
+    *stop_fallback = true;
+    let mut reader = Reader::default();
+    let reference = reader.frame(&board)?;
     active()?;
+    let prior_calls = *calls;
+    let imported = transcribe(providers, cfg, &mut board, calls).await?;
+    active()?;
+    check_values(&reference.values, &imported)?;
+    let mut expected = reference.values;
+    let check_budget = Duration::from_millis(600);
+    settle(
+        &active,
+        || reader.verify_frame(&board, &reference, &expected, None),
+        check_budget,
+    )
+    .await?;
     let t = Instant::now();
     let solution = solve(&board.cages, expected)?;
     tracing::info!(
         game_mode = "killer_sudoku",
         cages = board.cages.len(),
+        existing = expected.iter().filter(|&&d| d != 0).count(),
+        prior_harness_calls = prior_calls,
+        transcription_calls = *calls - prior_calls,
         search_ms = t.elapsed().as_secs_f64() * 1000.,
         "Solved locally"
     );
     if cfg.pointer_independent_mode || !expected.contains(&0) {
-        verify_frame(&board, &expected)?;
         if expected == solution {
             return Ok("Killer Sudoku is already complete.".into());
         }
@@ -1064,54 +1304,53 @@ pub(crate) async fn run(
         if expected[i] != 0 {
             continue;
         }
-        // Require the whole board to match before tapping. The first value
-        // follows the same checked path as every subsequent entry.
-        // Require the whole board to match before tapping, allowing brief
-        // highlight/pop-in animations to settle.
-        let pre_t = Instant::now();
-        loop {
-            active()?;
-            match verify_frame(&board, &expected) {
-                Ok(()) => break,
-                Err(e) if pre_t.elapsed() >= Duration::from_millis(600) => return Err(e),
-                Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
-            }
-        }
+        // Read the entire live position, including all givens and prior keys.
+        settle(
+            &active,
+            || reader.verify_frame(&board, &reference, &expected, None),
+            check_budget,
+        )
+        .await?;
+        let (row, col, digit) = (i / 9 + 1, i % 9 + 1, solution[i]);
         let (x, y) = cell_center(board.rect, i);
         exec.uia.game_target(&page, (x, y), false).await?;
         gate.check(&page, hub, "click", json!({"x":x,"y":y}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
-        *dispatched = true;
         glide_cursor::input::window_tap(hwnd, x, y)?;
+        // A tap can itself enter a latched value, move the selection or
+        // scroll the canvas. Recheck before sending any keyboard input.
+        settle(
+            &active,
+            || reader.verify_frame(&board, &reference, &expected, Some(i)),
+            check_budget,
+        )
+        .await?;
         exec.uia.game_target(&page, (x, y), true).await?;
         active()?;
-        let key = solution[i].to_string();
+        let key = digit.to_string();
         gate.check(&page, hub, "hotkey", json!({"keys":key}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
+        tracing::info!(row, col, digit, x, y, "Dispatching Killer Sudoku digit");
         glide_cursor::send_hotkey(&key)?;
-        expected[i] = solution[i];
-        let t = Instant::now();
-        loop {
-            active()?;
-            match verify_frame(&board, &expected) {
-                Ok(()) => break,
-                Err(e) if t.elapsed() >= Duration::from_secs(2) => {
-                    // An overlay can hide the board completely. Prefer a
-                    // specific interruption or counter change when available.
-                    if let Ok(latest) = exec.uia.game_document().await {
-                        check_page(&latest, &expected)?;
-                    }
-                    bail!(
-                        "Stopped after r{}c{} without replay. {e:#}",
-                        i / 9 + 1,
-                        i % 9 + 1
-                    );
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
-            }
+        let mut next = expected;
+        next[i] = digit;
+        let result = settle(
+            &active,
+            || reader.verify_frame(&board, &reference, &next, None),
+            Duration::from_secs(2),
+        )
+        .await;
+        active()?;
+        if let Err(ref e) = result {
+            tracing::warn!(row,col,digit,reason=%e,"Unverified digit, stopping without replay");
         }
         page = exec.uia.game_document().await?;
-        check_page(&page, &expected)?;
+        check_page(&page, &next)?;
+        if let Err(e) = result {
+            bail!("Stopped after sending {digit} to r{row}c{col} without replay. {e:#}")
+        }
+        expected = next;
+        tracing::info!(row, col, digit, "Verified Killer Sudoku digit");
         entered += 1;
     }
     Ok(format!(
@@ -1446,27 +1685,30 @@ mod tests {
             let mut expected = [0; 81];
             let page = UiSnapshot::default();
             check_feedback(&page, rect, &expected, &[]).unwrap();
-            check_occupancy(&occupancy(&lum, w, rect), &expected).unwrap();
+            assert_eq!(
+                Reader::default().read_values(&lum, w, rect).unwrap(),
+                expected
+            );
             expected[0] = 1;
             // Selection and small, disconnected marks must not confirm a key.
             for y in 0..40 {
                 lum[y * w..y * w + 40].fill((bg + ink) / 2);
             }
             for ys in [2..8, 12..19, 23..31] {
-                assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+                assert_ne!(occupancy(&lum, w, rect), expected.map(|d| d != 0));
                 for y in ys {
                     lum[y * w + 19] = ink;
                 }
             }
-            assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+            assert_ne!(occupancy(&lum, w, rect), expected.map(|d| d != 0));
             for y in 10..31 {
                 lum[y * w + 19] = ink;
             }
-            check_occupancy(&occupancy(&lum, w, rect), &expected).unwrap();
+            assert_eq!(occupancy(&lum, w, rect), expected.map(|d| d != 0));
             for y in 10..31 {
                 lum[y * w + 59] = ink;
             }
-            assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+            assert_ne!(occupancy(&lum, w, rect), expected.map(|d| d != 0));
         }
     }
     #[test]
@@ -1490,12 +1732,96 @@ mod tests {
                         lum[(y + p / glyph.width) * w + x + p % glyph.width] = i32::from(alpha);
                     }
                 }
+                let values = Reader::default().read_values(&lum, w, rect).unwrap();
+                assert_eq!(
+                    values,
+                    std::array::from_fn(|i| if full && i < 9 { i as u8 + 1 } else { 0 })
+                );
                 assert_eq!(
                     occupancy(&lum, w, rect),
                     std::array::from_fn(|i| full && i < 9)
                 );
             }
         }
+    }
+
+    #[test]
+    fn resume_and_dispatch_require_exact_values_even_with_equal_occupancy() {
+        let mut existing = [0; 81];
+        existing[12] = 4; // r2c4
+        let mut stale = existing;
+        stale[12] = 7;
+        assert!(
+            check_values(&existing, &stale)
+                .unwrap_err()
+                .to_string()
+                .contains("r2c4")
+        );
+        assert!(check_values(&existing, &[0; 81]).is_err());
+        let mut next = existing;
+        next[30] = 7;
+        let mut actual = next;
+        actual[30] = 4; // r4c4
+        assert!(
+            check_values(&actual, &next)
+                .unwrap_err()
+                .to_string()
+                .contains("r4c4")
+        );
+        assert!(solve(&expert_34_cages(), actual).is_err());
+        actual[30] = 0;
+        actual[31] = 7;
+        assert!(check_values(&actual, &next).is_err());
+        check_values(&next, &next).unwrap();
+    }
+
+    #[test]
+    fn same_cell_replacement_is_read_again_before_another_key() {
+        let rect = Rect {
+            right: 450,
+            bottom: 450,
+            ..Default::default()
+        };
+        let mut reader = Reader::default();
+        let mut render = |second: u8| {
+            let mut lum = vec![0; 450 * 450];
+            for (row, d) in [(1, 4), (3, second)] {
+                let (m, pixels) = glide_cursor::typography::inter(false)
+                    .unwrap()
+                    .rasterize((b'0' + d) as char, 30.);
+                let x = 150 + (50 - m.width) / 2;
+                let y = row * 50 + (50 - m.height) / 2;
+                for (i, a) in pixels.into_iter().enumerate() {
+                    lum[(y + i / m.width) * 450 + x + i % m.width] = i32::from(a);
+                }
+            }
+            reader.read_values(&lum, 450, rect).unwrap()
+        };
+        let expected = render(7);
+        assert_eq!((expected[12], expected[30]), (4, 7));
+        let observed = render(4);
+        assert_eq!((observed[12], observed[30]), (4, 4));
+        assert!(check_values(&observed, &expected).is_err());
+    }
+
+    #[test]
+    fn tap_must_preserve_grid_and_target_before_key() {
+        let blank = || Frame {
+            values: [0; 81],
+            anchors: vec![[0; 24]],
+            selected: None,
+        };
+        let reference = blank();
+        let mut now = blank();
+        now.selected = Some(12);
+        assert!(compare_frames(&now, &reference, &reference.values, Some(30)).is_err());
+        now.selected = Some(30);
+        compare_frames(&now, &reference, &reference.values, Some(30)).unwrap();
+        now.values[30] = 4;
+        assert!(compare_frames(&now, &reference, &reference.values, Some(30)).is_err());
+        now.values[30] = 0;
+        now.anchors[0] = [u16::MAX; 24];
+        assert!(compare_frames(&now, &reference, &reference.values, None).is_err());
     }
 
     #[test]

@@ -987,13 +987,34 @@ impl Reader {
     }
 }
 
+// One-based addresses throughout the trace, including every mismatch when
+// a key lands in another cell. Log puzzle values only, never raw provider text.
+fn cell(i: usize) -> String {
+    format!("r{}c{}", i / 9 + 1, i % 9 + 1)
+}
+fn grid_rows(grid: &Grid) -> String {
+    grid.chunks_exact(9)
+        .map(|row| {
+            row.iter()
+                .map(|&d| if d == 0 { '.' } else { char::from(b'0' + d) })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn check_values(observed: &Grid, expected: &Grid) -> Result<()> {
-    for (i, (&actual, &wanted)) in observed.iter().zip(expected).enumerate() {
-        ensure!(
-            actual == wanted,
-            "Board mismatch at r{}c{}: expected {wanted}, observed {actual} (0 means no full-size digit)",
-            i / 9 + 1,
-            i % 9 + 1
+    if observed != expected {
+        let differences = observed
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, (a, b))| format!("{} expected {b}, observed {a}", cell(i)))
+            .collect::<Vec<_>>();
+        bail!(
+            "Board mismatch at {} (0 means no full-size digit)",
+            differences.join("; ")
         );
     }
     Ok(())
@@ -1058,9 +1079,10 @@ impl Reader {
         reference: &Frame,
         expected: &Grid,
         target: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<Frame> {
         let current = self.frame(board)?;
-        compare_frames(&current, reference, expected, target)
+        compare_frames(&current, reference, expected, target)?;
+        Ok(current)
     }
 }
 
@@ -1089,17 +1111,38 @@ fn compare_frames(
 
 // Retry observations only. Never repeat an uncertain tap or key.
 async fn settle(
+    stage: &str,
     active: &impl Fn() -> Result<()>,
-    mut probe: impl FnMut() -> Result<()>,
+    mut probe: impl FnMut() -> Result<Frame>,
     budget: Duration,
-) -> Result<()> {
+) -> Result<Frame> {
     let start = Instant::now();
+    let mut retries = 0u32;
     loop {
         active()?;
         match probe() {
-            Ok(()) => return Ok(()),
-            Err(e) if start.elapsed() >= budget => return Err(e),
-            Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
+            Ok(frame) => {
+                if retries > 0 {
+                    tracing::info!(
+                        stage,
+                        retries,
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "Board settled"
+                    );
+                }
+                return Ok(frame);
+            }
+            Err(e) if start.elapsed() >= budget => {
+                tracing::warn!(stage,retries,reason=%e,"Board verification timed out");
+                return Err(e);
+            }
+            Err(e) => {
+                if retries == 0 {
+                    tracing::info!(stage,reason=%e,"Retrying observation only");
+                }
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(16)).await
+            }
         }
     }
 }
@@ -1194,6 +1237,24 @@ fn check_feedback(
     Ok(())
 }
 
+// The harness may drop the future on a new voice intent. Preserve the last
+// stage even when cancellation bypasses the normal Result path.
+struct PlaybackTrace {
+    stage: &'static str,
+    target: Option<usize>,
+    verified: usize,
+}
+impl Drop for PlaybackTrace {
+    fn drop(&mut self) {
+        if self.stage != "complete" {
+            tracing::warn!(stage=self.stage,target=?self.target.map(cell),verified=self.verified,"Killer Sudoku stopped or interrupted");
+        }
+    }
+}
+
+static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[tracing::instrument(name="killer_sudoku", skip_all, fields(attempt=ATTEMPT.fetch_add(1,std::sync::atomic::Ordering::Relaxed), prior_calls=*calls),err(level="warn"))]
 pub(crate) async fn run(
     exec: &ToolExecutor,
     hub: &SteeringHub,
@@ -1203,6 +1264,11 @@ pub(crate) async fn run(
     stop_fallback: &mut bool,
     calls: &mut usize,
 ) -> Result<String> {
+    let mut trace = PlaybackTrace {
+        stage: "acquire_document",
+        target: None,
+        verified: 0,
+    };
     let hwnd = initial.window.hwnd;
     let epoch = hub.cancel_epoch();
     let generation = hub.intent_generation();
@@ -1241,27 +1307,36 @@ pub(crate) async fn run(
         .first()
         .filter(|n| n.role == "doc")
         .context("Missing game document")?;
+    trace.stage = "detect_board";
     let mut board = capture_and_detect_board(hwnd, (!root.rect.is_empty()).then_some(root.rect))?;
     active()?;
     // Once the local board is identified, a conflicting or stale read must
     // stop the run. The harness uses this flag to suppress planner replay.
     *stop_fallback = true;
     let mut reader = Reader::default();
+    trace.stage = "read_existing";
     let reference = reader.frame(&board)?;
+    tracing::info!(board=?board.rect,selected=?reference.selected.map(cell),local=%grid_rows(&reference.values),"Initial board");
     active()?;
     let prior_calls = *calls;
+    trace.stage = "transcription";
     let imported = transcribe(providers, cfg, &mut board, calls).await?;
     active()?;
+    trace.stage = "compare_import";
+    tracing::info!(imported=%grid_rows(&imported),"Transcribed digits");
     check_values(&reference.values, &imported)?;
     let mut expected = reference.values;
     let check_budget = Duration::from_millis(600);
+    trace.stage = "after_transcription";
     settle(
+        trace.stage,
         &active,
         || reader.verify_frame(&board, &reference, &expected, None),
         check_budget,
     )
     .await?;
     let t = Instant::now();
+    trace.stage = "solve";
     let solution = solve(&board.cages, expected)?;
     tracing::info!(
         game_mode = "killer_sudoku",
@@ -1272,7 +1347,9 @@ pub(crate) async fn run(
         search_ms = t.elapsed().as_secs_f64() * 1000.,
         "Solved locally"
     );
+    tracing::info!(solution=%grid_rows(&solution),"Local solution");
     if cfg.pointer_independent_mode || !expected.contains(&0) {
+        trace.stage = "complete";
         if expected == solution {
             return Ok("Killer Sudoku is already complete.".into());
         }
@@ -1285,6 +1362,7 @@ pub(crate) async fn run(
             "Solved locally. Pointer input is disabled. No input sent.\n{rows}"
         ));
     }
+    trace.stage = "initial_feedback";
     let baseline = counters(&start, board.rect);
     let check_page = |page: &UiSnapshot, grid: &Grid| -> Result<()> {
         check(page)?;
@@ -1297,7 +1375,6 @@ pub(crate) async fn run(
         check_feedback(page, board.rect, grid, &baseline)
     };
     let mut gate = GameGate::new(Category::StaticPuzzle, &start, hub);
-    let mut entered = 0;
     let mut page = exec.uia.game_document().await?;
     check_page(&page, &expected)?;
     for i in 0..81 {
@@ -1305,7 +1382,10 @@ pub(crate) async fn run(
             continue;
         }
         // Read the entire live position, including all givens and prior keys.
-        settle(
+        trace.target = Some(i);
+        trace.stage = "before_tap";
+        let before = settle(
+            trace.stage,
             &active,
             || reader.verify_frame(&board, &reference, &expected, None),
             check_budget,
@@ -1313,46 +1393,66 @@ pub(crate) async fn run(
         .await?;
         let (row, col, digit) = (i / 9 + 1, i % 9 + 1, solution[i]);
         let (x, y) = cell_center(board.rect, i);
+        trace.stage = "tap_target";
+        tracing::info!(row,col,x,y,existing=before.values[i],imported=imported[i],planned=digit,selected=?before.selected.map(cell),"Killer Sudoku tap target");
         exec.uia.game_target(&page, (x, y), false).await?;
         gate.check(&page, hub, "click", json!({"x":x,"y":y}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
+        trace.stage = "tap_dispatch";
         glide_cursor::input::window_tap(hwnd, x, y)?;
         // A tap can itself enter a latched value, move the selection or
         // scroll the canvas. Recheck before sending any keyboard input.
-        settle(
+        trace.stage = "after_tap";
+        let tapped = settle(
+            trace.stage,
             &active,
             || reader.verify_frame(&board, &reference, &expected, Some(i)),
             check_budget,
         )
         .await?;
+        trace.stage = "keyboard_focus";
+        tracing::info!(row,col,selected=?tapped.selected.map(cell),observed=tapped.values[i],"After tap");
         exec.uia.game_target(&page, (x, y), true).await?;
         active()?;
         let key = digit.to_string();
+        trace.stage = "key_gate";
         gate.check(&page, hub, "hotkey", json!({"keys":key}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
-        tracing::info!(row, col, digit, x, y, "Dispatching Killer Sudoku digit");
+        trace.stage = "key_dispatch";
         glide_cursor::send_hotkey(&key)?;
+        tracing::info!(row,col,planned=digit,key=%key,"Key dispatch returned successfully");
         let mut next = expected;
         next[i] = digit;
+        trace.stage = "after_key";
         let result = settle(
+            trace.stage,
             &active,
             || reader.verify_frame(&board, &reference, &next, None),
             Duration::from_secs(2),
         )
         .await;
         active()?;
-        if let Err(ref e) = result {
-            tracing::warn!(row,col,digit,reason=%e,"Unverified digit, stopping without replay");
+        match &result {
+            Ok(frame) => {
+                tracing::info!(row,col,planned=digit,observed=frame.values[i],selected=?frame.selected.map(cell),"Screen readback")
+            }
+            Err(e) => {
+                tracing::warn!(row,col,digit,reason=%e,"Unverified digit, stopping without replay")
+            }
         }
+        trace.stage = "post_key_feedback";
         page = exec.uia.game_document().await?;
         check_page(&page, &next)?;
         if let Err(e) = result {
+            trace.stage = "after_key";
             bail!("Stopped after sending {digit} to r{row}c{col} without replay. {e:#}")
         }
         expected = next;
         tracing::info!(row, col, digit, "Verified Killer Sudoku digit");
-        entered += 1;
+        trace.verified += 1;
     }
+    trace.stage = "complete";
+    let entered = trace.verified;
     Ok(format!(
         "Solved Killer Sudoku locally. Observed {entered} new entries."
     ))
@@ -1773,6 +1873,18 @@ mod tests {
         actual[31] = 7;
         assert!(check_values(&actual, &next).is_err());
         check_values(&next, &next).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_identify_both_ends_of_a_misdirected_key() {
+        let mut expected = [0; 81];
+        expected[30] = 4;
+        let mut actual = [0; 81];
+        actual[12] = 4;
+        let message = check_values(&actual, &expected).unwrap_err().to_string();
+        assert!(message.contains("r2c4 expected 0, observed 4"));
+        assert!(message.contains("r4c4 expected 4, observed 0"));
+        assert_eq!(grid_rows(&actual).split('/').nth(1), Some("...4....."));
     }
 
     #[test]

@@ -870,6 +870,63 @@ fn occupancy(lum: &[i32], w: usize, rect: Rect) -> [bool; 81] {
 // with packed rows so checking the whole board stays cheap during playback.
 type Glyph = [u16; 24];
 
+// Isolate the connected center digit before resizing. A detached sum or
+// dashed border must not determine the glyph's bounding box.
+fn center_ink(ink: &mut [u8], width: usize) -> Result<()> {
+    let height = ink.len() / width;
+    let mut visited = vec![false; ink.len()];
+    let mut best = Vec::new();
+    let mut component = Vec::new();
+    for start in 0..ink.len() {
+        if visited[start] || ink[start] < 24 {
+            continue;
+        }
+        component.clear();
+        component.push(start);
+        visited[start] = true;
+        let mut cursor = 0;
+        let (mut left, mut right, mut top, mut bottom) = (width, 0, height, 0);
+        while cursor < component.len() {
+            let i = component[cursor];
+            cursor += 1;
+            let (x, y) = (i % width, i / width);
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+            for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let j = row * width + col;
+                    if !visited[j] && ink[j] >= 24 {
+                        visited[j] = true;
+                        component.push(j);
+                    }
+                }
+            }
+        }
+        if left <= width / 2
+            && right >= width / 2
+            && top <= height / 2
+            && bottom >= height / 2
+            && (bottom + 1 - top) * 2 >= height
+        {
+            ensure!(best.is_empty(), "Ambiguous center glyph");
+            std::mem::swap(&mut best, &mut component);
+        }
+    }
+    ensure!(!best.is_empty(), "No isolated full-size center glyph");
+    visited.fill(false);
+    for i in best {
+        visited[i] = true;
+    }
+    for (v, keep) in ink.iter_mut().zip(visited) {
+        if !keep {
+            *v = 0
+        }
+    }
+    Ok(())
+}
+
 fn glyph(ink: &[u8], width: usize, cut: u8) -> Option<Glyph> {
     let height = ink.len() / width;
     let peak = *ink.iter().max()?;
@@ -963,15 +1020,17 @@ impl Reader {
             let x = |pct| rect.left as usize + (100 * c + pct) * rect.width() as usize / 900;
             let y = |pct| rect.top as usize + (100 * r + pct) * rect.height() as usize / 900;
             ink.clear();
-            for j in y(25)..y(80) {
-                for k in x(22)..x(78) {
+            for j in y(17)..y(83) {
+                for k in x(17)..x(83) {
                     ink.push(lum[j * w + k].abs_diff(bg) as u8);
                 }
             }
+            center_ink(&mut ink, x(83) - x(17))
+                .map_err(|e| anyhow::anyhow!("Unreadable r{}c{}: {e}", r + 1, c + 1))?;
             // Sample the antialiased edges as well as the solid stroke.
             let mut masks = [[0; 24]; 3];
             for (mask, cut) in masks.iter_mut().zip([2, 3, 4]) {
-                *mask = glyph(&ink, x(78) - x(22), cut)
+                *mask = glyph(&ink, x(83) - x(17), cut)
                     .with_context(|| format!("Missing digit at r{}c{}", r + 1, c + 1))?;
             }
             grid[i] = if let Some(&digit) = self.cache.get(&masks) {
@@ -1811,6 +1870,39 @@ mod tests {
             assert_ne!(occupancy(&lum, w, rect), expected.map(|d| d != 0));
         }
     }
+    #[test]
+    fn raised_seven_keeps_top_bar_without_corner_ink() {
+        // The top bar begins above the former quarter-cell crop. A separate
+        // high-contrast mark at the corner must not extend the digit's bounds.
+        let font = glide_cursor::typography::inter(false).unwrap();
+        let mut reader = Reader::default();
+        for (bg, ink) in [(210, 45), (35, 215), (164, 52)] {
+            let w = 9 * 60;
+            let rect = Rect {
+                right: w as i32,
+                bottom: w as i32,
+                ..Default::default()
+            };
+            let mut lum = vec![bg; w * w];
+            for (c, d) in ['7', '2'].into_iter().enumerate() {
+                let (m, pixels) = font.rasterize(d, 40.);
+                let left = c * 60 + (60 - m.width) / 2;
+                for (i, a) in pixels.into_iter().enumerate() {
+                    lum[(11 + i / m.width) * w + left + i % m.width] =
+                        bg + (ink - bg) * i32::from(a) / 255;
+                }
+                for y in 10..17 {
+                    lum[y * w + c * 60 + 12] = ink;
+                }
+            }
+            let actual = reader.read_values(&lum, w, rect).unwrap();
+            assert_eq!(&actual[..2], &[7, 2]);
+            let mut switched = actual;
+            switched.swap(0, 1);
+            assert!(check_values(&actual, &switched).is_err());
+        }
+    }
+
     #[test]
     fn values_and_pencil_marks_at_different_scales() {
         let font = glide_cursor::typography::inter(false).unwrap();

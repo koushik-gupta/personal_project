@@ -173,6 +173,8 @@ fn board_crop(page: &UiSnapshot, r: Rect) -> Option<glide_cursor::RawBgraFrame> 
 struct BoardFrame(Vec<[i16; 3]>);
 
 impl BoardFrame {
+    const FG_THRESH: i16 = 20;
+
     fn capture(page: &UiSnapshot, rect: Rect) -> Option<Self> {
         let f = board_crop(page, rect)?;
         Self::from_crop(&f)
@@ -232,7 +234,6 @@ impl BoardFrame {
     /// both empty and occupied squares, while reliably detecting piece entry,
     /// exit, and piece-for-piece captures.
     fn changes(&self, next: &Self) -> u64 {
-        const FG_THRESH: i16 = 20;
         const PIECE_COLOR_THRESH: i16 = 20;
         const MIN_CHANGED_PIXELS: usize = 16;
         let mut mask = 0u64;
@@ -250,8 +251,8 @@ impl BoardFrame {
             for r in 2..14 {
                 for c in 2..14 {
                     let i = r * 16 + c;
-                    let fg_a = Self::max_channel_diff(a[i], bg_a) >= FG_THRESH;
-                    let fg_b = Self::max_channel_diff(b[i], bg_b) >= FG_THRESH;
+                    let fg_a = Self::max_channel_diff(a[i], bg_a) >= Self::FG_THRESH;
+                    let fg_b = Self::max_channel_diff(b[i], bg_b) >= Self::FG_THRESH;
                     let pixel_changed = if fg_a != fg_b {
                         true
                     } else if fg_a && fg_b {
@@ -279,6 +280,107 @@ impl BoardFrame {
             }
         }
         mask
+    }
+}
+
+// Keep opponent samples from the admitted position, including pieces that
+// may have been captured long before a promotion. No cross-game templates.
+#[derive(Default)]
+struct PromotionSamples(Vec<(cozy_chess::Piece, [u16; 16])>);
+
+impl PromotionSamples {
+    fn silhouette(frame: &BoardFrame, square: cozy_chess::Square, side: Color) -> [u16; 16] {
+        let cell = square as usize ^ if side == Color::White { 56 } else { 7 };
+        let pixels = &frame.0[cell * 256..(cell + 1) * 256];
+        let bg = BoardFrame::square_border_bg(pixels);
+        std::array::from_fn(|row| {
+            pixels[row * 16..(row + 1) * 16].iter().fold(0, |bits, &p| {
+                (bits << 1) | u16::from(BoardFrame::max_channel_diff(p, bg) >= BoardFrame::FG_THRESH)
+            })
+        })
+    }
+
+    fn from_board(board: &Board, side: Color, frame: Option<&BoardFrame>) -> Self {
+        let Some(frame) = frame else {
+            return Self::default();
+        };
+        let mut samples = Vec::new();
+        for square in board.colors(!side) {
+            let shape = Self::silhouette(frame, square, side);
+            if shape != [0; 16] {
+                samples.push((board.piece_on(square).unwrap(), shape));
+            }
+        }
+        Self(samples)
+    }
+
+    fn identify(
+        &self,
+        frame: &BoardFrame,
+        to: cozy_chess::Square,
+        side: Color,
+    ) -> Option<cozy_chess::Piece> {
+        use cozy_chess::Piece::*;
+        // Missing rivals can turn an underpromotion into a false queen match.
+        if ![Queen, Rook, Bishop, Knight, Pawn]
+            .iter()
+            .all(|p| self.0.iter().any(|(q, _)| q == p))
+        {
+            return None;
+        }
+        let shape = Self::silhouette(frame, to, side);
+        let distance = |a: &[u16; 16], b: &[u16; 16]| -> u32 {
+            a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+        };
+        let (piece, best) = self.0.iter().min_by_key(|(_, s)| distance(&shape, s))?;
+        // Only accept within half the measured separation from every rival,
+        // including the pawn during animation and the empty square.
+        let separation = self
+            .0
+            .iter()
+            .filter(|(p, _)| p != piece)
+            .map(|(_, s)| distance(best, s))
+            .chain([distance(best, &[0; 16])])
+            .min()?;
+        (2 * distance(&shape, best) < separation).then_some(*piece)
+    }
+
+    fn resolve(
+        &self,
+        board: &Board,
+        side: Color,
+        mask: u64,
+        grid: &Grid,
+        frame: &BoardFrame,
+    ) -> Option<Move> {
+        if board.side_to_move() == side || mask.count_ones() != 2 {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        board.generate_moves(|moves| {
+            for mv in moves {
+                if mv.promotion.is_none() {
+                    continue;
+                }
+                let mut next = board.clone();
+                next.play_unchecked(mv);
+                if changed_squares(board, &next, side) == mask && matches_grid(&next, side, grid) {
+                    candidates.push(mv);
+                }
+            }
+            false
+        });
+        let first = *candidates.first()?;
+        if candidates.len() != 4
+            || !candidates
+                .iter()
+                .all(|m| (m.from, m.to) == (first.from, first.to))
+        {
+            return None;
+        }
+        let piece = self.identify(frame, first.to, side);
+        tracing::info!(square=%first.to, ?piece, samples=self.0.len(), "Opponent promotion identity");
+        candidates.into_iter().find(|m| m.promotion == piece)
     }
 }
 
@@ -1115,6 +1217,7 @@ pub(crate) struct Game {
     history: Vec<u64>,
     rect: Rect,
     baseline: Option<BoardFrame>,
+    promotion_samples: PromotionSamples,
 }
 
 fn full_history(page:&UiSnapshot)->Option<(Board,Vec<String>,Vec<u64>)>{
@@ -1239,6 +1342,7 @@ impl Game {
         binding:Binding,rect:Rect,board:Board,moves:Vec<String>,history:Vec<u64>,color:Color,imported:bool,baseline:Option<BoardFrame>)->Result<Self>{
         tracing::info!(plies=moves.len(),source=if imported {"position"} else if has_rows(page) {"moves"} else {"opening"},?color,"Local chess position acquired");
         Ok(Self {
+            promotion_samples: PromotionSamples::from_board(&board, color, baseline.as_ref()),
             baseline,
             recoveries:Default::default(),
             observations: std::sync::atomic::AtomicUsize::new(1),
@@ -1401,7 +1505,7 @@ impl Game {
         Some((b, moves, h))
     }
     fn visual_progress(&self, s: &UiSnapshot, own: Option<Move>, expected: &Board, stalled: bool)
-        -> Option<((Board, Vec<String>, Vec<u64>), BoardFrame)> {
+        -> Option<((Board, Vec<String>, Vec<u64>), BoardFrame, Option<Move>)> {
         let base = self.baseline.as_ref()?;
         let crop = board_crop(s, self.rect)?;
         let frame = BoardFrame::from_crop(&crop)?;
@@ -1415,6 +1519,7 @@ impl Game {
             Some(board) if board.side_to_move() != expected.side_to_move() => Some(board),
             other => exposed_position(s).or(other),
         };
+        let mut visual_promotion = None;
         let mut reply = continuation(&self.board, expected, self.color, mask, observed.as_ref());
         // An unchanged crop alone cannot establish a new move. On a stall,
         // require independent piece evidence against the previous position.
@@ -1427,6 +1532,17 @@ impl Game {
             let (candidate, count) = grid_replies(s, self.rect, expected, self.color, &grid);
             tracing::info!(occupancy_matches=count, occupied=grid.occupied.count_ones(), stalled,
                 "Chess occupancy fallback");
+            // Only break a four-way tie after our own ply is checkpointed.
+            // Keep exact delta, occupancy, legality and UIA evidence mandatory.
+            if count == 4 && own.is_none() && reply.is_none() {
+                visual_promotion = self.promotion_samples.resolve(expected, self.color, mask, &grid, &frame)
+                    .filter(|&mv| {
+                        let mut next = expected.clone();
+                        next.play_unchecked(mv);
+                        orientation(s, self.rect, &next, Some(self.color)).is_ok_and(|v| v == self.color)
+                    });
+            }
+            let candidate = candidate.or(visual_promotion);
             // Before our own move is checkpointed, allow a 2-ply reply only when
             // both the piece occupancy grid AND the exact 64-square pixel delta
             // agree on the same unique legal reply (prevents swallowing fast replies
@@ -1438,7 +1554,7 @@ impl Game {
             };
             if let Some(mv) = candidate.filter(|&mv| own.is_none() || dual_confirmed(mv)) {
                 tracing::info!(
-                    source = if own.is_none() { "occupancy" } else { "occupancy_exact_dual" },
+                    source = if visual_promotion.is_some() { "promotion_shape" } else if own.is_none() { "occupancy" } else { "occupancy_exact_dual" },
                     reply = %display_san_move(expected, mv),
                     occupied = grid.occupied.count_ones(),
                     mask = format_args!("{mask:016x}"),
@@ -1482,7 +1598,7 @@ impl Game {
             fen = %board,
             "Chess visual candidate"
         );
-        Some(((board, moves, history), frame))
+        Some(((board, moves, history), frame, visual_promotion))
     }
     async fn recover(&mut self,uia:&glide_uia::UiaEngine,s:&UiSnapshot)->Result<UiSnapshot>{
         self.recoveries.take()?;
@@ -1498,6 +1614,7 @@ impl Game {
         };
         self.table=Arc::new(parking_lot::Mutex::new(Search::new()));
         self.predicted=None;
+        self.promotion_samples = PromotionSamples::from_board(&board, self.color, self.baseline.as_ref());
         (self.board,self.moves,self.history)=(board,moves,history);
         tracing::info!(history_rebuilds=1,"Rebound verified game");
         Ok(fresh)
@@ -1762,7 +1879,7 @@ impl Game {
             }
             let mut progress=if self.baseline.is_some() {None} else {self.update(&s)};
             if self.baseline.is_some() {
-                if let Some((candidate,frame))=self.visual_progress(&s,pending,&expected,stalled) {
+                if let Some((candidate,frame,visual_promotion))=self.visual_progress(&s,pending,&expected,stalled) {
                     unmatched_since = None;
                     if candidate.0.status() != GameStatus::Ongoing
                         && candidate.0.hash() == expected.hash()
@@ -1774,7 +1891,8 @@ impl Game {
                     tokio::time::sleep(Duration::from_millis(55)).await;
                     self.guard()?;
                     if let Some(stable) = BoardFrame::capture(&s,self.rect)
-                        .filter(|next| frame.changes(next) == 0) {
+                        .filter(|next| frame.changes(next) == 0 && visual_promotion.is_none_or(|mv|
+                            self.promotion_samples.identify(next, mv.to, self.color) == mv.promotion)) {
                         // Advance the frame and the corresponding logical position
                         // together. Subsequent deltas now contain only the reply.
                         self.baseline = Some(stable);
@@ -2540,6 +2658,93 @@ mod frame_tests {
         assert_eq!(matching_replies(&imported, |_| false), (None, 0));
         let (candidate, count) = matching_replies(&imported, |_| true);
         assert!(candidate.is_none() && count > 1);
+    }
+
+    #[test]
+    fn promotion_tie_uses_opponent_samples_and_exact_evidence() {
+        use cozy_chess::Piece::*;
+        // Synthetic pieces with distinct silhouettes, sampled on the opening
+        // board and retained even after the original queens disappear.
+        let paint = |frame: &mut BoardFrame, cell: usize, piece: cozy_chess::Piece, bg| {
+            let pixels = &mut frame.0[cell * 256..][..256];
+            pixels.fill([bg; 3]);
+            for y in 3..13 {
+                for x in 2..14 {
+                    if y > 10 || x / 2 == piece as usize + 1 {
+                        pixels[y * 16 + x] = [10; 3];
+                    }
+                }
+            }
+        };
+        for (fen, side, from, to) in [
+            (
+                "2r3k1/5pp1/3Qb2p/7P/P3P3/8/2p2KP1/7N b - - 0 30",
+                Color::White,
+                "c2",
+                "c1",
+            ),
+            ("7k/2P5/8/8/8/8/8/K7 w - - 0 1", Color::Black, "c7", "c8"),
+            ("1r5k/2P5/8/8/8/8/8/K7 w - - 0 1", Color::Black, "c7", "b8"),
+        ] {
+            let board: Board = fen.parse().unwrap();
+            let mut frame = BoardFrame(vec![[130; 3]; 64 * 256]);
+            for (cell, p) in [Rook, Knight, Bishop, Queen, King, Bishop, Knight, Rook]
+                .into_iter()
+                .enumerate()
+            {
+                paint(
+                    &mut frame,
+                    if side == Color::White { cell } else { 7 - cell },
+                    p,
+                    130,
+                );
+                paint(&mut frame, cell + 8, Pawn, 130);
+            }
+            let samples = PromotionSamples::from_board(&Board::default(), side, Some(&frame));
+            for piece in [Queen, Rook, Bishop, Knight] {
+                let mv = Move {
+                    from: from.parse().unwrap(),
+                    to: to.parse().unwrap(),
+                    promotion: Some(piece),
+                };
+                let mut end = board.clone();
+                end.play(mv);
+                let mask = changed_squares(&board, &end, side);
+                if side == Color::White {
+                    assert_eq!(mask, 0x0404000000000000);
+                }
+                let grid = Grid {
+                    occupied: if side == Color::White {
+                        end.occupied().0.swap_bytes()
+                    } else {
+                        end.occupied().0.reverse_bits().swap_bytes()
+                    },
+                    marginal: 0,
+                    side: None,
+                };
+                assert_eq!(
+                    matching_replies(&board, |b| matches_grid(b, side, &grid)),
+                    (None, 4)
+                );
+                let cell = mv.to as usize ^ if side == Color::White { 56 } else { 7 };
+                paint(&mut frame, cell, piece, 210);
+                assert_eq!(samples.resolve(&board, side, mask, &grid, &frame), Some(mv));
+                assert_eq!(
+                    samples.resolve(&board, side, mask | 1 << 25, &grid, &frame),
+                    None
+                );
+                assert_eq!(
+                    PromotionSamples::default().resolve(&board, side, mask, &grid, &frame),
+                    None
+                );
+                let mut ambiguous = PromotionSamples(samples.0.clone());
+                let other = if piece == Queen { Knight } else { Queen };
+                ambiguous.0.push((other, PromotionSamples::silhouette(&frame, mv.to, side)));
+                assert_eq!(ambiguous.resolve(&board, side, mask, &grid, &frame), None);
+                paint(&mut frame, cell, Pawn, 210);
+                assert_eq!(samples.resolve(&board, side, mask, &grid, &frame), None);
+            }
+        }
     }
 
     #[test]

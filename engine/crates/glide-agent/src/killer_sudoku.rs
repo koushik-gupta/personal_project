@@ -775,10 +775,22 @@ fn parse_read(raw: &str, cages: &mut [Cage]) -> Result<Grid> {
         tracing::warn!(raw_len = raw.len(), parse_err = %e, "Killer Sudoku transcription JSON parse failed");
         anyhow::anyhow!("Invalid Killer Sudoku transcription: {e}")
     })?;
-    ensure!(
-        !read.uncertain && read.cages.len() == cages.len(),
-        "Missing or uncertain cage labels"
-    );
+    if read.uncertain || read.cages.len() != cages.len() {
+        tracing::warn!(
+            uncertain = read.uncertain,
+            got_cages = read.cages.len(),
+            expected_cages = cages.len(),
+            digits = read.digits.len(),
+            "Killer Sudoku transcription rejected: missing or uncertain cage labels"
+        );
+        bail!(
+            "Missing or uncertain cage labels (uncertain={}, got_cages={}, expected_cages={}, digits={})",
+            read.uncertain,
+            read.cages.len(),
+            cages.len(),
+            read.digits.len()
+        );
+    }
     let mut seen = vec![false; cages.len()];
     for [id, r, c, sum] in read.cages {
         let i = id as usize;

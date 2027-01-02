@@ -1276,6 +1276,9 @@ impl Game {
         if let Some(m) = self.predicted.take().filter(|m| self.board.is_legal(*m)) {
             return Some(m);
         }
+        if let Some(mv) = crate::uci::best_move(&self.board, 80) {
+            return Some(mv);
+        }
         let mut search = self.table.lock();
         let mv = search.pick(
             &self.board,

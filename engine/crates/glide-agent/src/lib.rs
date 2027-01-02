@@ -10,6 +10,7 @@ mod linux_blocks;
 #[cfg(target_os = "linux")]
 mod linux_gameplay;
 mod search;
+mod uci;
 mod sudoku;
 mod agenda;
 mod local;

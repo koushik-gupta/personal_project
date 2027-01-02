@@ -753,33 +753,6 @@ pub(crate) fn visual_surface(goal: &str, s: &UiSnapshot) -> bool {
     capture_and_detect_board(s.window.hwnd, doc).is_ok()
 }
 
-fn notes_off(s: &UiSnapshot) -> bool {
-    let mut off = false;
-    for (i, n) in s.nodes.iter().enumerate() {
-        let name = n.name.to_lowercase();
-        let mut words = name.split_whitespace();
-        if !matches!(
-            words.next().map(|w| w.trim_end_matches(':')),
-            Some("notes" | "pencil" | "pencilmarks")
-        ) {
-            continue;
-        }
-        let adjacent = s.nodes.get(i + 1).map(|n| n.name.as_str());
-        for field in words
-            .chain(n.state.as_deref())
-            .chain(n.value.as_deref())
-            .chain(adjacent)
-        {
-            match field.trim().to_lowercase().as_str() {
-                "on" | "pressed" | "checked" | "true" | "aria-pressed=true" => return false,
-                "off" | "unchecked" | "false" | "aria-pressed=false" => off = true,
-                _ => {}
-            }
-        }
-    }
-    off
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transcription {
@@ -864,10 +837,20 @@ fn occupancy(lum: &[i32], w: usize, rect: Rect) -> [bool; 81] {
         let bg = cell_background_luma(lum, w, rect, r, c);
         let x = |pct| rect.left as usize + (100 * c + pct) * rect.width() as usize / 900;
         let y = |pct| rect.top as usize + (100 * r + pct) * rect.height() as usize / 900;
-        let rows = (y(30)..y(80))
-            .filter(|&j| (x(24)..x(76)).any(|k| (lum[j * w + k] - bg).abs() >= 24))
-            .count();
-        rows * 3 >= y(100) - y(0)
+        // A value spans consecutive rows through the middle of the cell.
+        // Do not add up the heights of several disconnected pencil marks.
+        let mut run = 0;
+        for j in y(30)..y(80) {
+            if (x(24)..x(76)).any(|k| (lum[j * w + k] - bg).abs() >= 24) {
+                run += 1;
+                if run * 3 >= y(100) - y(0) && j >= y(50) && j + 1 - run <= y(50) {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
     })
 }
 
@@ -889,44 +872,86 @@ fn verify_frame(board: &DetectedBoard, expected: &Grid) -> Result<()> {
         "Killer Sudoku boundaries changed"
     );
     let observed = occupancy(&luma_plane(&f.bgra, w, h), w, rect);
+    check_occupancy(&observed, expected)
+}
+
+fn check_occupancy(observed: &[bool; 81], expected: &Grid) -> Result<()> {
     for (i, &d) in expected.iter().enumerate() {
-        ensure!(
-            observed[i] == (d != 0),
-            "Unexpected occupancy at r{}c{} (expected {d})",
-            i / 9 + 1,
-            i % 9 + 1
-        );
+        let (r, c) = (i / 9 + 1, i % 9 + 1);
+        if observed[i] && d == 0 {
+            bail!("Unexpected entry at r{r}c{c}")
+        }
+        if !observed[i] && d != 0 {
+            bail!(
+                "No full-size digit at r{r}c{c} (expected {d}). The cell may be blank or in pencil mode"
+            )
+        }
     }
     Ok(())
 }
 
-// Optional accessibility feedback supplements the canvas check. Do not
-// require a particular counter layout or infer a digit from a corner label.
-fn mistakes(page: &UiSnapshot) -> Option<u32> {
-    let i = page
-        .nodes
-        .iter()
-        .position(|n| n.name.to_lowercase().starts_with("mistakes"))?;
-    let node = &page.nodes[i];
-    [
-        Some(node.name.as_str()),
-        node.value.as_deref(),
-        page.nodes.get(i + 1).map(|n| n.name.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|s| s.split(|c: char| !c.is_ascii_digit()))
-    .find_map(|v| v.parse().ok())
+// Some canvases expose only a numeric fraction outside the board. Observe
+// increases at the same location without depending on localized labels.
+// A missing counter is never evidence that an entry succeeded.
+fn counters(page: &UiSnapshot, board: Rect) -> Vec<(Rect, u32, u32)> {
+    let mut result = Vec::new();
+    for (i, n) in page.nodes.iter().enumerate() {
+        if !n.rect.is_empty() && board.contains_point(n.center().0, n.center().1) {
+            continue;
+        }
+        for field in std::iter::once(n.name.as_str()).chain(n.value.as_deref()) {
+            let Some((left, right)) = field.split_once('/') else {
+                continue;
+            };
+            if right.contains('/') {
+                continue;
+            }
+            let left = left
+                .split_whitespace()
+                .last()
+                .or_else(|| i.checked_sub(1).map(|j| page.nodes[j].name.trim()));
+            let right = right
+                .split_whitespace()
+                .next()
+                .or_else(|| page.nodes.get(i + 1).map(|v| v.name.trim()));
+            if let (Some(value), Some(limit)) = (
+                left.and_then(|s| s.parse::<u32>().ok()),
+                right.and_then(|s| s.parse::<u32>().ok()),
+            ) && value <= limit
+                && limit > 0
+            {
+                result.push((n.rect, value, limit));
+            }
+        }
+    }
+    result
 }
 
 fn check_feedback(
     page: &UiSnapshot,
     rect: Rect,
     expected: &Grid,
-    before: Option<u32>,
+    before: &[(Rect, u32, u32)],
 ) -> Result<()> {
-    if let (Some(a), Some(b)) = (before, mistakes(page)) {
-        ensure!(a == b, "Mistake count changed from {a} to {b}")
+    ensure!(
+        !has_blocking_modal_or_input(page),
+        "Game interrupted by a dialog or focused input"
+    );
+    for (location, value, limit) in counters(page, rect) {
+        for &(old, previous, max) in before {
+            if max == limit && (location == old || location.intersects(&old)) {
+                // A filled-cell count is expected to advance with each entry.
+                if limit as usize == expected.len()
+                    && value as usize == expected.iter().filter(|&&d| d != 0).count()
+                {
+                    continue;
+                }
+                ensure!(
+                    value <= previous,
+                    "Possible mistake: board counter increased from {previous}/{limit} to {value}/{limit}"
+                );
+            }
+        }
     }
     for n in &page.nodes {
         if !matches!(n.role.as_str(), "cell" | "gridcell") || n.rect.is_empty() {
@@ -986,15 +1011,17 @@ pub(crate) async fn run(
         ensure!(
             s.window.hwnd == hwnd
                 && !s.is_excluded_window
-                && !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
-                && !has_blocking_modal_or_input(s),
+                && !cfg.is_app_excluded(&s.window.process_name, &s.window.title),
             "Killer Sudoku unavailable"
         );
-
         Ok(())
     };
     let start = exec.uia.reacquire_game().await?;
     check(&start)?;
+    ensure!(
+        !has_blocking_modal_or_input(&start),
+        "Game blocked by a dialog or focused input"
+    );
     let root = start
         .nodes
         .first()
@@ -1012,40 +1039,43 @@ pub(crate) async fn run(
         search_ms = t.elapsed().as_secs_f64() * 1000.,
         "Solved locally"
     );
-    verify_frame(&board, &expected)?;
-    if cfg.pointer_independent_mode || !notes_off(&start) {
-        let why = if cfg.pointer_independent_mode {
-            "Pointer input is disabled"
-        } else {
-            "Could not confirm pencil mode is off"
-        };
+    if cfg.pointer_independent_mode || !expected.contains(&0) {
+        verify_frame(&board, &expected)?;
+        if expected == solution {
+            return Ok("Killer Sudoku is already complete.".into());
+        }
         let rows = solution
             .chunks_exact(9)
             .map(|r| r.iter().map(|d| char::from(b'0' + *d)).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        return Ok(format!("Solved locally. {why}. No input sent.\n{rows}"));
+        return Ok(format!(
+            "Solved locally. Pointer input is disabled. No input sent.\n{rows}"
+        ));
     }
-    let initial_mistakes = mistakes(&start);
-    let mut gate = GameGate::new(Category::StaticPuzzle, &start, hub);
-    let mut entered = 0;
-    for i in 0..81 {
-        if expected[i] != 0 {
-            continue;
-        }
-        let page = exec.uia.game_document().await?;
-        check(&page)?;
-        ensure!(notes_off(&page), "Cannot verify that pencil mode is off");
-        check_feedback(&page, board.rect, &expected, initial_mistakes)?;
+    let baseline = counters(&start, board.rect);
+    let check_page = |page: &UiSnapshot, grid: &Grid| -> Result<()> {
+        check(page)?;
         ensure!(
             page.nodes
                 .first()
                 .is_some_and(|n| n.id == root.id && n.value == root.value && n.rect == root.rect),
             "Game document changed"
         );
-        if entered > 0 {
-            verify_frame(&board, &expected)?;
+        check_feedback(page, board.rect, grid, &baseline)
+    };
+    let mut gate = GameGate::new(Category::StaticPuzzle, &start, hub);
+    let mut entered = 0;
+    let mut page = exec.uia.game_document().await?;
+    check_page(&page, &expected)?;
+    for i in 0..81 {
+        if expected[i] != 0 {
+            continue;
         }
+        // Require the whole board to match before tapping. The first value
+        // follows the same checked path as every subsequent entry.
+        active()?;
+        verify_frame(&board, &expected)?;
         let (x, y) = cell_center(board.rect, i);
         exec.uia.game_target(&page, (x, y), false).await?;
         gate.check(&page, hub, "click", json!({"x":x,"y":y}))?;
@@ -1053,6 +1083,7 @@ pub(crate) async fn run(
         *dispatched = true;
         glide_cursor::input::window_tap(hwnd, x, y)?;
         exec.uia.game_target(&page, (x, y), true).await?;
+        active()?;
         let key = solution[i].to_string();
         gate.check(&page, hub, "hotkey", json!({"keys":key}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
@@ -1064,29 +1095,23 @@ pub(crate) async fn run(
             match verify_frame(&board, &expected) {
                 Ok(()) => break,
                 Err(e) if t.elapsed() >= Duration::from_secs(2) => {
-                    return Err(e.context(format!(
-                        "Unverified entry at r{}c{}, stopped without replay",
+                    // An overlay can hide the board completely. Prefer a
+                    // specific interruption or counter change when available.
+                    if let Ok(latest) = exec.uia.game_document().await {
+                        check_page(&latest, &expected)?;
+                    }
+                    bail!(
+                        "Stopped after r{}c{} without replay. {e:#}",
                         i / 9 + 1,
                         i % 9 + 1
-                    )));
+                    );
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(16)).await,
             }
         }
+        page = exec.uia.game_document().await?;
+        check_page(&page, &expected)?;
         entered += 1;
-    }
-    if entered > 0 {
-        let page = exec.uia.game_document().await?;
-        active()?;
-        ensure!(
-            page.window.hwnd == hwnd
-                && page
-                    .nodes
-                    .first()
-                    .is_some_and(|n| n.id == root.id && n.value == root.value),
-            "Game document changed"
-        );
-        check_feedback(&page, board.rect, &expected, initial_mistakes)?;
     }
     Ok(format!(
         "Solved Killer Sudoku locally. Observed {entered} new entries."
@@ -1407,20 +1432,112 @@ mod tests {
     }
 
     #[test]
-    fn pencil_mode_requires_unambiguous_off_state() {
-        let mut s = UiSnapshot::default();
-        assert!(!notes_off(&s));
-        s.nodes.push(UiNode {
-            name: "Notes".into(),
+    fn unlabeled_board_requires_a_full_height_entry_at_the_target() {
+        for (bg, ink) in [(224, 38), (35, 212)] {
+            let w = 360;
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 360,
+                bottom: 360,
+            };
+            let mut lum = vec![bg; w * w];
+            let mut expected = [0; 81];
+            let page = UiSnapshot::default();
+            check_feedback(&page, rect, &expected, &[]).unwrap();
+            check_occupancy(&occupancy(&lum, w, rect), &expected).unwrap();
+            expected[0] = 1;
+            // Selection and small, disconnected marks must not confirm a key.
+            for y in 0..40 {
+                lum[y * w..y * w + 40].fill((bg + ink) / 2);
+            }
+            for ys in [2..8, 12..19, 23..31] {
+                assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+                for y in ys {
+                    lum[y * w + 19] = ink;
+                }
+            }
+            assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+            for y in 10..31 {
+                lum[y * w + 19] = ink;
+            }
+            check_occupancy(&occupancy(&lum, w, rect), &expected).unwrap();
+            for y in 10..31 {
+                lum[y * w + 59] = ink;
+            }
+            assert!(check_occupancy(&occupancy(&lum, w, rect), &expected).is_err());
+        }
+    }
+    #[test]
+    fn values_and_pencil_marks_at_different_scales() {
+        let font = glide_cursor::typography::inter(false).unwrap();
+        for cell in [28usize, 45, 70] {
+            let w = cell * 9;
+            let rect = Rect {
+                right: w as i32,
+                bottom: w as i32,
+                ..Default::default()
+            };
+            for (size, full) in [(0.25, false), (0.65, true)] {
+                let mut lum = vec![0; w * w];
+                for i in 0..9 {
+                    let (glyph, coverage) =
+                        font.rasterize((b'1' + i as u8) as char, size * cell as f32);
+                    let x = i * cell + (cell - glyph.width) / 2;
+                    let y = (cell - glyph.height) / 2;
+                    for (p, alpha) in coverage.into_iter().enumerate() {
+                        lum[(y + p / glyph.width) * w + x + p % glyph.width] = i32::from(alpha);
+                    }
+                }
+                assert_eq!(
+                    occupancy(&lum, w, rect),
+                    std::array::from_fn(|i| full && i < 9)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counter_increase_dialog_and_wrong_cell_value_halt_playback() {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 360,
+            bottom: 360,
+        };
+        let mut page = UiSnapshot::default();
+        let node = |name: &str| UiNode {
+            name: name.into(),
             ..Default::default()
-        });
-        assert!(!notes_off(&s));
-        s.nodes.push(UiNode {
-            name: "OFF".into(),
+        };
+        page.nodes = vec![node("0"), node("/"), node("3")];
+        let before = counters(&page, rect);
+        assert_eq!(before.len(), 1);
+        check_feedback(&page, rect, &[0; 81], &before).unwrap();
+        let mut grid = [0; 81];
+        grid[0] = 1;
+        let mut progress = UiSnapshot::default();
+        progress.nodes = vec![node("0/81")];
+        let counts = counters(&progress, rect);
+        progress.nodes = vec![node("1/81")];
+        check_feedback(&progress, rect, &grid, &counts).unwrap();
+        page.nodes = vec![node("1/3")];
+        assert!(check_feedback(&page, rect, &[0; 81], &before).is_err());
+        page.nodes = vec![UiNode {
+            role: "dialog".into(),
             ..Default::default()
-        });
-        assert!(notes_off(&s));
-        s.nodes[0].state = Some("checked".into());
-        assert!(!notes_off(&s));
+        }];
+        assert!(check_feedback(&page, rect, &[0; 81], &[]).is_err());
+        page.nodes = vec![UiNode {
+            role: "gridcell".into(),
+            value: Some("4".into()),
+            rect: Rect {
+                right: 40,
+                bottom: 40,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        assert!(check_feedback(&page, rect, &[0; 81], &[]).is_err());
     }
 }

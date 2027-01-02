@@ -761,9 +761,20 @@ struct Transcription {
     uncertain: bool,
 }
 
+fn extract_json_object(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match (trimmed.find('{'), trimmed.rfind('}')) {
+        (Some(start), Some(end)) if start < end => &trimmed[start..=end],
+        _ => trimmed,
+    }
+}
+
 fn parse_read(raw: &str, cages: &mut [Cage]) -> Result<Grid> {
-    let read: Transcription =
-        serde_json::from_str(raw.trim()).context("Invalid Killer Sudoku transcription")?;
+    let json_slice = extract_json_object(raw);
+    let read: Transcription = serde_json::from_str(json_slice).map_err(|e| {
+        tracing::warn!(raw_len = raw.len(), parse_err = %e, "Killer Sudoku transcription JSON parse failed");
+        anyhow::anyhow!("Invalid Killer Sudoku transcription: {e}")
+    })?;
     ensure!(
         !read.uncertain && read.cages.len() == cages.len(),
         "Missing or uncertain cage labels"

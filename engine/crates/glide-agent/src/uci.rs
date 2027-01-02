@@ -138,8 +138,22 @@ fn parse_bestmove(line: &str) -> Option<&str> {
 }
 
 fn parse_legal_uci_move(board: &Board, uci: &str) -> Option<Move> {
-    let mv = Move::from_str(uci).ok()?;
-    board.is_legal(mv).then_some(mv)
+    if let Ok(mv) = Move::from_str(uci) {
+        if board.is_legal(mv) {
+            return Some(mv);
+        }
+    }
+    // Standard UCI emits king-destination castling (e1g1/e1c1/e8g8/e8c8),
+    // while cozy-chess uses king-captures-rook (e1h1/e1a1/e8h8/e8a8).
+    let mapped = match uci {
+        "e1g1" => Some("e1h1"),
+        "e1c1" => Some("e1a1"),
+        "e8g8" => Some("e8h8"),
+        "e8c8" => Some("e8a8"),
+        _ => None,
+    }?;
+    let mv = Move::from_str(mapped).ok()?;
+    (board.piece_on(mv.from) == Some(cozy_chess::Piece::King) && board.is_legal(mv)).then_some(mv)
 }
 
 fn find_binary() -> Option<PathBuf> {
@@ -243,5 +257,12 @@ mod tests {
         assert!(parse_legal_uci_move(&board, "e2e5").is_none());
         assert!(parse_legal_uci_move(&board, "e7e5").is_none());
         assert!(parse_legal_uci_move(&board, "invalid").is_none());
+
+        let castle: Board =
+            "r2qkbnr/pppb1ppp/2np4/1B6/3NP3/8/PPP2PPP/RNBQK2R w KQkq - 1 6"
+                .parse()
+                .unwrap();
+        let mv = parse_legal_uci_move(&castle, "e1g1").unwrap();
+        assert_eq!(mv.to_string(), "e1h1");
     }
 }

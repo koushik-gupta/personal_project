@@ -870,17 +870,100 @@ fn occupancy(lum: &[i32], w: usize, rect: Rect) -> [bool; 81] {
 // with packed rows so checking the whole board stays cheap during playback.
 type Glyph = [u16; 24];
 
-// Isolate the connected center digit before resizing. A detached sum or
-// dashed border must not determine the glyph's bounding box.
-fn center_ink(ink: &mut [u8], width: usize) -> Result<()> {
+/// Diagnostic metadata captured whenever a cell's center ink is extracted.
+/// Logged on any isolation, reconciliation, or verification failure so live
+/// issues on unfamiliar fonts/themes are immediately diagnosable.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+struct CellInkStats {
+    bg_luma: i32,
+    peak_contrast: u8,
+    cc_thresh: u8,
+    component_count: usize,
+    bbox: (usize, usize, usize, usize), // (left, top, right, bottom)
+    crop_w: usize,
+    crop_h: usize,
+    ink_pixels: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellGlyph {
+    masks: [Glyph; 3],
+}
+
+/// Shift-tolerant Hamming distance between two 16x24 packed glyphs over
+/// dx in {-1, 0, +1} and dy in {-1, 0, +1}. Absorbs 1px subpixel/AA jitter
+/// between cells of the same website font without weakening digit separation.
+fn shifted_distance(a: &Glyph, b: &Glyph) -> u32 {
+    let mut best = distance(a, b);
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let mut d = 0u32;
+            for row in 0..24i32 {
+                let ra = a[row as usize];
+                let rb_raw = if (0..24).contains(&(row + dy)) {
+                    b[(row + dy) as usize]
+                } else {
+                    0
+                };
+                let rb = if dx > 0 {
+                    rb_raw >> (dx as u32)
+                } else if dx < 0 {
+                    rb_raw << ((-dx) as u32)
+                } else {
+                    rb_raw
+                };
+                d += (ra ^ rb).count_ones();
+                if d >= best {
+                    break;
+                }
+            }
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+fn glyph_set_distance(a: &[Glyph; 3], b: &[Glyph; 3]) -> u32 {
+    let mut best = u32::MAX;
+    for ga in a {
+        for gb in b {
+            best = best.min(shifted_distance(ga, gb));
+        }
+    }
+    best
+}
+
+/// Isolates the single connected center digit before resizing, using an
+/// adaptive threshold `max(24, peak * 35 / 100)` so faint selection-tint
+/// gradients or pale dashed-border bleed cannot bridge onto a high-contrast
+/// digit and corrupt its bounding box.
+fn center_ink_with_stats(ink: &mut [u8], width: usize, bg_luma: i32) -> Result<CellInkStats> {
     let height = ink.len() / width;
+    let peak = ink.iter().copied().max().unwrap_or(0);
+    let cc_thresh = 24u8.max(((u16::from(peak) * 35) / 100) as u8);
+    let mut stats = CellInkStats {
+        bg_luma,
+        peak_contrast: peak,
+        cc_thresh,
+        crop_w: width,
+        crop_h: height,
+        ..Default::default()
+    };
     let mut visited = vec![false; ink.len()];
     let mut best = Vec::new();
+    let mut best_bbox = (0usize, 0usize, 0usize, 0usize);
     let mut component = Vec::new();
     for start in 0..ink.len() {
-        if visited[start] || ink[start] < 24 {
+        if visited[start] || ink[start] < cc_thresh {
             continue;
         }
+        stats.component_count += 1;
         component.clear();
         component.push(start);
         visited[start] = true;
@@ -897,7 +980,7 @@ fn center_ink(ink: &mut [u8], width: usize) -> Result<()> {
             for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
                 for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
                     let j = row * width + col;
-                    if !visited[j] && ink[j] >= 24 {
+                    if !visited[j] && ink[j] >= cc_thresh {
                         visited[j] = true;
                         component.push(j);
                     }
@@ -910,21 +993,38 @@ fn center_ink(ink: &mut [u8], width: usize) -> Result<()> {
             && bottom >= height / 2
             && (bottom + 1 - top) * 2 >= height
         {
-            ensure!(best.is_empty(), "Ambiguous center glyph");
+            ensure!(
+                best.is_empty(),
+                "Ambiguous center glyph (components={}, peak={}, thresh={})",
+                stats.component_count,
+                peak,
+                cc_thresh
+            );
+            best_bbox = (left, top, right, bottom);
             std::mem::swap(&mut best, &mut component);
         }
     }
-    ensure!(!best.is_empty(), "No isolated full-size center glyph");
+    ensure!(
+        !best.is_empty(),
+        "No isolated full-size center glyph (components={}, peak={}, thresh={}, crop={}x{})",
+        stats.component_count,
+        peak,
+        cc_thresh,
+        width,
+        height
+    );
+    stats.bbox = best_bbox;
+    stats.ink_pixels = best.len();
     visited.fill(false);
     for i in best {
         visited[i] = true;
     }
     for (v, keep) in ink.iter_mut().zip(visited) {
         if !keep {
-            *v = 0
+            *v = 0;
         }
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn glyph(ink: &[u8], width: usize, cut: u8) -> Option<Glyph> {
@@ -965,7 +1065,9 @@ fn distance(a: &Glyph, b: &Glyph) -> u32 {
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
-fn classify(masks: &[Glyph; 3]) -> Result<u8> {
+/// Optional Inter template fallback retained strictly for offline/legacy
+/// `Reader::read_values()` unit tests; never a hard gate during live play.
+fn classify_inter(masks: &[Glyph; 3]) -> Result<u8> {
     static TEMPLATES: std::sync::OnceLock<Vec<(usize, Glyph)>> = std::sync::OnceLock::new();
     let templates = TEMPLATES.get_or_init(|| {
         let mut out = Vec::new();
@@ -975,7 +1077,7 @@ fn classify(masks: &[Glyph; 3]) -> Result<u8> {
                     for size in 12..=56 {
                         let (m, alpha) = font.rasterize((b'0' + d) as char, size as f32);
                         if let Some(shape) = glyph(&alpha, m.width, 3) {
-                            out.push((d as usize, shape))
+                            out.push((d as usize, shape));
                         }
                     }
                 }
@@ -986,8 +1088,8 @@ fn classify(masks: &[Glyph; 3]) -> Result<u8> {
     let mut scores = [u32::MAX; 10];
     for mask in masks {
         for (digit, reference) in templates {
-            let distance = distance(mask, reference);
-            scores[*digit] = scores[*digit].min(distance);
+            let d = distance(mask, reference);
+            scores[*digit] = scores[*digit].min(d);
         }
     }
     let mut order = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -1000,17 +1102,112 @@ fn classify(masks: &[Glyph; 3]) -> Result<u8> {
     Ok(best as u8)
 }
 
-// Cache only identical normalized shapes within this invocation. A changed
-// value in an already occupied cell must be recognized afresh.
+/// Per-run, board-local library of how THIS website renders digits 1..=9.
+/// Seeded from 1-shot cloud transcription and expanded as new digits are
+/// entered and verified via delta + mistake-counter checks.
+#[derive(Default, Clone)]
+struct ExemplarBank {
+    /// `by_digit[d]` holds up to 4 live normalized glyphs observed for digit `d`.
+    by_digit: [Vec<[Glyph; 3]>; 10],
+}
+
+const SAME_FONT_MAX: u32 = 44;
+const SAME_CELL_MAX: u32 = 44;
+const DISTINCT_DIGIT_MIN: u32 = 34;
+const EXEMPLAR_MARGIN: u32 = 10;
+
+impl ExemplarBank {
+    fn best_for_digit(&self, digit: u8, masks: &[Glyph; 3]) -> Option<u32> {
+        self.by_digit[digit as usize]
+            .iter()
+            .map(|ex| glyph_set_distance(ex, masks))
+            .min()
+    }
+
+    fn best_other_digit(&self, exclude: u8, masks: &[Glyph; 3]) -> Option<(u8, u32)> {
+        (1u8..=9)
+            .filter(|&d| d != exclude)
+            .filter_map(|d| self.best_for_digit(d, masks).map(|dist| (d, dist)))
+            .min_by_key(|&(_, dist)| dist)
+    }
+
+    /// Verifies that `masks` is consistent with `expected_digit` (if already
+    /// learned) and distinct from every other learned digit `d' != expected_digit`.
+    fn verify_and_learn(&mut self, expected_digit: u8, masks: [Glyph; 3], addr: &str) -> Result<()> {
+        let same_dist = self.best_for_digit(expected_digit, &masks);
+        let other = self.best_other_digit(expected_digit, &masks);
+
+        if let Some(d_same) = same_dist {
+            ensure!(
+                d_same <= SAME_FONT_MAX,
+                "Live glyph at {addr} diverges from learned '{expected_digit}' (dist={d_same} > {SAME_FONT_MAX}, other={other:?})"
+            );
+            if let Some((other_d, d_other)) = other {
+                ensure!(
+                    d_other >= d_same + EXEMPLAR_MARGIN,
+                    "Live glyph at {addr} is ambiguous between '{expected_digit}' (dist={d_same}) and '{other_d}' (dist={d_other})"
+                );
+            }
+        } else if let Some((other_d, d_other)) = other {
+            ensure!(
+                d_other >= DISTINCT_DIGIT_MIN,
+                "First-seen '{expected_digit}' at {addr} looks too close to already-learned '{other_d}' (dist={d_other} < {DISTINCT_DIGIT_MIN})"
+            );
+        }
+
+        let bucket = &mut self.by_digit[expected_digit as usize];
+        if bucket.len() < 4 && bucket.iter().all(|ex| glyph_set_distance(ex, &masks) > 12) {
+            bucket.push(masks);
+        }
+        Ok(())
+    }
+
+    /// Classifies `masks` using board-local exemplars if a confident match exists.
+    fn classify_local(&self, masks: &[Glyph; 3]) -> Option<u8> {
+        let mut ranked: Vec<(u8, u32)> = (1u8..=9)
+            .filter_map(|d| self.best_for_digit(d, masks).map(|dist| (d, dist)))
+            .collect();
+        if ranked.is_empty() {
+            return None;
+        }
+        ranked.sort_unstable_by_key(|&(_, dist)| dist);
+        let (best_d, best_dist) = ranked[0];
+        let second_ok = ranked
+            .get(1)
+            .is_none_or(|&(_, d2)| d2 >= best_dist + EXEMPLAR_MARGIN);
+        (best_dist <= SAME_FONT_MAX && second_ok).then_some(best_d)
+    }
+}
+
+/// Font-agnostic structural snapshot of the 9x9 board.
+struct StructuralFrame {
+    occupied: [bool; 81],
+    glyphs: [Option<CellGlyph>; 81],
+    stats: [Option<CellInkStats>; 81],
+    anchors: Vec<Glyph>,
+    selected: Option<usize>,
+}
+
 #[derive(Default)]
 struct Reader {
     cache: std::collections::HashMap<[Glyph; 3], u8>,
+    exemplars: ExemplarBank,
 }
+
 impl Reader {
-    fn read_values(&mut self, lum: &[i32], w: usize, rect: Rect) -> Result<Grid> {
+    /// Extracts font-agnostic occupancy + isolated center glyphs + diagnostics.
+    /// Never fails because a website uses a non-Inter font.
+    fn extract_structural(
+        &self,
+        lum: &[i32],
+        w: usize,
+        rect: Rect,
+    ) -> Result<([bool; 81], [Option<CellGlyph>; 81], [Option<CellInkStats>; 81])> {
         let occupied = occupancy(lum, w, rect);
-        let mut grid = [0; 81];
+        let mut glyphs = [None; 81];
+        let mut stats_arr = [None; 81];
         let mut ink = Vec::new();
+
         for i in 0..81 {
             if !occupied[i] {
                 continue;
@@ -1019,30 +1216,204 @@ impl Reader {
             let bg = cell_background_luma(lum, w, rect, r, c);
             let x = |pct| rect.left as usize + (100 * c + pct) * rect.width() as usize / 900;
             let y = |pct| rect.top as usize + (100 * r + pct) * rect.height() as usize / 900;
+            let crop_w = x(83) - x(17);
             ink.clear();
             for j in y(17)..y(83) {
                 for k in x(17)..x(83) {
                     ink.push(lum[j * w + k].abs_diff(bg) as u8);
                 }
             }
-            center_ink(&mut ink, x(83) - x(17))
-                .map_err(|e| anyhow::anyhow!("Unreadable r{}c{}: {e}", r + 1, c + 1))?;
-            // Sample the antialiased edges as well as the solid stroke.
+            let stats = match center_ink_with_stats(&mut ink, crop_w, bg) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        cell = %cell(i),
+                        bg_luma = bg,
+                        crop_w,
+                        crop_h = y(83) - y(17),
+                        error = %e,
+                        "Killer Sudoku center_ink isolation failed"
+                    );
+                    return Err(anyhow::anyhow!("Unreadable {}: {e}", cell(i)));
+                }
+            };
             let mut masks = [[0; 24]; 3];
             for (mask, cut) in masks.iter_mut().zip([2, 3, 4]) {
-                *mask = glyph(&ink, x(83) - x(17), cut)
-                    .with_context(|| format!("Missing digit at r{}c{}", r + 1, c + 1))?;
+                *mask = glyph(&ink, crop_w, cut)
+                    .with_context(|| format!("Missing digit mask at {} ({stats:?})", cell(i)))?;
             }
+            glyphs[i] = Some(CellGlyph { masks });
+            stats_arr[i] = Some(stats);
+        }
+        Ok((occupied, glyphs, stats_arr))
+    }
+
+    /// Backwards-compatible digit reader: prefers board-local exemplars first,
+    /// then falls back to Inter templates so existing offline tests pass unchanged.
+    fn read_values(&mut self, lum: &[i32], w: usize, rect: Rect) -> Result<Grid> {
+        let (occupied, glyphs, stats_arr) = self.extract_structural(lum, w, rect)?;
+        let mut grid = [0; 81];
+        for i in 0..81 {
+            if !occupied[i] {
+                continue;
+            }
+            let masks = glyphs[i].context("Missing extracted glyph")?.masks;
             grid[i] = if let Some(&digit) = self.cache.get(&masks) {
                 digit
+            } else if let Some(digit) = self.exemplars.classify_local(&masks) {
+                self.cache.insert(masks, digit);
+                digit
             } else {
-                let digit = classify(&masks)
-                    .map_err(|e| anyhow::anyhow!("Unreadable r{}c{}: {e}", r + 1, c + 1))?;
+                let digit = classify_inter(&masks).map_err(|e| {
+                    tracing::warn!(
+                        cell = %cell(i),
+                        stats = ?stats_arr[i],
+                        error = %e,
+                        "Inter fallback classification failed"
+                    );
+                    anyhow::anyhow!("Unreadable {}: {e}", cell(i))
+                })?;
                 self.cache.insert(masks, digit);
                 digit
             };
         }
         Ok(grid)
+    }
+
+    fn capture_structural(&self, board: &DetectedBoard) -> Result<StructuralFrame> {
+        let f = glide_cursor::capture_raw_bgra_frame(ScreenResolution::P720, region(board.rect))?;
+        let (w, h) = (f.width as usize, f.height as usize);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        };
+        let lum = luma_plane(&f.bgra, w, h);
+        let (occupied, glyphs, stats) = self.extract_structural(&lum, w, rect)?;
+        let bg: [i32; 81] =
+            std::array::from_fn(|i| cell_background_luma(&lum, w, rect, i / 9, i % 9));
+        let anchors = board
+            .cages
+            .iter()
+            .map(|c| {
+                let i = c.anchor();
+                let mut mark = [0u16; 24];
+                for (row, bits) in mark.iter_mut().enumerate() {
+                    let y = (100 * (i / 9) + row) * h / 900;
+                    for k in 0..16 {
+                        let x = (100 * (i % 9) + 2 * k) * w / 900;
+                        if (lum[y * w + x] - bg[i]).abs() >= 24 {
+                            *bits |= 1 << k;
+                        }
+                    }
+                }
+                mark
+            })
+            .collect();
+        let mut sorted = bg;
+        let median = *sorted.select_nth_unstable(40).1;
+        let mut highlights: [_; 81] = std::array::from_fn(|i| ((bg[i] - median).abs(), i));
+        highlights.sort_unstable();
+        let selected = (highlights[80].0 >= 30 && highlights[80].0 - highlights[79].0 >= 12)
+            .then_some(highlights[80].1);
+        Ok(StructuralFrame {
+            occupied,
+            glyphs,
+            stats,
+            anchors,
+            selected,
+        })
+    }
+
+    /// Reconciles 1-shot cloud `imported` digits against live structural occupancy
+    /// and seeds the board-local `ExemplarBank` in the website's own font.
+    fn reconcile_and_seed_exemplars(
+        &mut self,
+        reference: &StructuralFrame,
+        imported: &Grid,
+    ) -> Result<()> {
+        for i in 0..81 {
+            let has_ink = reference.occupied[i];
+            let d = imported[i];
+            if has_ink != (d != 0) {
+                tracing::warn!(
+                    cell = %cell(i),
+                    pixel_occupied = has_ink,
+                    transcribed_digit = d,
+                    stats = ?reference.stats[i],
+                    "Initial occupancy mismatch between live board and vision transcription"
+                );
+                bail!(
+                    "Initial board mismatch at {}: pixels occupied={has_ink}, transcribed={d}",
+                    cell(i)
+                );
+            }
+            if d != 0 {
+                let g = reference.glyphs[i]
+                    .with_context(|| format!("Missing glyph at {}", cell(i)))?;
+                self.exemplars.verify_and_learn(d, g.masks, &cell(i))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Font-agnostic live frame verification during playback.
+    /// - Checks locked cage anchors and tap selection.
+    /// - Verifies every unchanged cell kept its exact empty/glyph state.
+    /// - On `after_key` (`new_entry = Some((idx, digit))`), verifies the target
+    ///   cell transitioned `empty -> single centered glyph` consistent with the
+    ///   board-local `ExemplarBank` (learning `digit` on first sight).
+    fn verify_live_frame(
+        &mut self,
+        board: &DetectedBoard,
+        reference: &StructuralFrame,
+        expected_grid: &Grid,
+        expected_glyphs: &[Option<CellGlyph>; 81],
+        target_selected: Option<usize>,
+        new_entry: Option<(usize, u8)>,
+    ) -> Result<StructuralFrame> {
+        let current = self.capture_structural(board)?;
+        for (id, (a, b)) in reference.anchors.iter().zip(&current.anchors).enumerate() {
+            ensure!(distance(a, b) <= 63, "Cage {id} changed or board moved");
+        }
+        if let (Some(i), Some(j)) = (target_selected, current.selected) {
+            ensure!(
+                i == j,
+                "Tap targeted {} but {} appears selected",
+                cell(i),
+                cell(j)
+            );
+        }
+        for i in 0..81 {
+            let want_occ = expected_grid[i] != 0;
+            if current.occupied[i] != want_occ {
+                bail!(
+                    "Board occupancy mismatch at {}: expected occupied={want_occ} (digit {}), observed occupied={}",
+                    cell(i),
+                    expected_grid[i],
+                    current.occupied[i]
+                );
+            }
+            if !want_occ {
+                continue;
+            }
+            let cur_g = current.glyphs[i].context("Missing live glyph")?;
+            if let Some((new_i, new_d)) = new_entry
+                && i == new_i
+            {
+                self.exemplars
+                    .verify_and_learn(new_d, cur_g.masks, &cell(i))?;
+            } else if let Some(prev_g) = expected_glyphs[i] {
+                let d = glyph_set_distance(&prev_g.masks, &cur_g.masks);
+                ensure!(
+                    d <= SAME_CELL_MAX,
+                    "Existing cell {} glyph mutated unexpectedly (dist={d} > {SAME_CELL_MAX})",
+                    cell(i)
+                );
+            }
+        }
+        Ok(current)
     }
 }
 
@@ -1374,23 +1745,39 @@ pub(crate) async fn run(
     *stop_fallback = true;
     let mut reader = Reader::default();
     trace.stage = "read_existing";
-    let reference = reader.frame(&board)?;
-    tracing::info!(board=?board.rect,selected=?reference.selected.map(cell),local=%grid_rows(&reference.values),"Initial board");
+    let reference = reader.capture_structural(&board)?;
+    let initial_occ_count = reference.occupied.iter().filter(|&&b| b).count();
+    tracing::info!(
+        board = ?board.rect,
+        selected = ?reference.selected.map(cell),
+        occupied_cells = initial_occ_count,
+        "Initial structural board captured (font-agnostic)"
+    );
     active()?;
     let prior_calls = *calls;
     trace.stage = "transcription";
     let imported = transcribe(providers, cfg, &mut board, calls).await?;
     active()?;
     trace.stage = "compare_import";
-    tracing::info!(imported=%grid_rows(&imported),"Transcribed digits");
-    check_values(&reference.values, &imported)?;
-    let mut expected = reference.values;
+    tracing::info!(imported = %grid_rows(&imported), "Transcribed digits");
+    reader.reconcile_and_seed_exemplars(&reference, &imported)?;
+    let mut expected = imported;
+    let mut expected_glyphs = reference.glyphs;
     let check_budget = Duration::from_millis(600);
     trace.stage = "after_transcription";
-    settle(
+    settle_structural(
         trace.stage,
         &active,
-        || reader.verify_frame(&board, &reference, &expected, None),
+        || {
+            reader.verify_live_frame(
+                &board,
+                &reference,
+                &expected,
+                &expected_glyphs,
+                None,
+                None,
+            )
+        },
         check_budget,
     )
     .await?;
@@ -1406,7 +1793,7 @@ pub(crate) async fn run(
         search_ms = t.elapsed().as_secs_f64() * 1000.,
         "Solved locally"
     );
-    tracing::info!(solution=%grid_rows(&solution),"Local solution");
+    tracing::info!(solution = %grid_rows(&solution), "Local solution");
     if cfg.pointer_independent_mode || !expected.contains(&0) {
         trace.stage = "complete";
         if expected == solution {
@@ -1440,37 +1827,61 @@ pub(crate) async fn run(
         if expected[i] != 0 {
             continue;
         }
-        // Read the entire live position, including all givens and prior keys.
         trace.target = Some(i);
         trace.stage = "before_tap";
-        let before = settle(
+        let before = settle_structural(
             trace.stage,
             &active,
-            || reader.verify_frame(&board, &reference, &expected, None),
+            || {
+                reader.verify_live_frame(
+                    &board,
+                    &reference,
+                    &expected,
+                    &expected_glyphs,
+                    None,
+                    None,
+                )
+            },
             check_budget,
         )
         .await?;
         let (row, col, digit) = (i / 9 + 1, i % 9 + 1, solution[i]);
         let (x, y) = cell_center(board.rect, i);
         trace.stage = "tap_target";
-        tracing::info!(row,col,x,y,existing=before.values[i],imported=imported[i],planned=digit,selected=?before.selected.map(cell),"Killer Sudoku tap target");
+        tracing::info!(
+            row,
+            col,
+            x,
+            y,
+            existing = expected[i],
+            planned = digit,
+            selected = ?before.selected.map(cell),
+            "Killer Sudoku tap target"
+        );
         exec.uia.game_target(&page, (x, y), false).await?;
         gate.check(&page, hub, "click", json!({"x":x,"y":y}))?;
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
         trace.stage = "tap_dispatch";
         glide_cursor::input::window_tap(hwnd, x, y)?;
-        // A tap can itself enter a latched value, move the selection or
-        // scroll the canvas. Recheck before sending any keyboard input.
         trace.stage = "after_tap";
-        let tapped = settle(
+        let tapped = settle_structural(
             trace.stage,
             &active,
-            || reader.verify_frame(&board, &reference, &expected, Some(i)),
+            || {
+                reader.verify_live_frame(
+                    &board,
+                    &reference,
+                    &expected,
+                    &expected_glyphs,
+                    Some(i),
+                    None,
+                )
+            },
             check_budget,
         )
         .await?;
         trace.stage = "keyboard_focus";
-        tracing::info!(row,col,selected=?tapped.selected.map(cell),observed=tapped.values[i],"After tap");
+        tracing::info!(row, col, selected = ?tapped.selected.map(cell), "After tap");
         exec.uia.game_target(&page, (x, y), true).await?;
         active()?;
         let key = digit.to_string();
@@ -1479,35 +1890,40 @@ pub(crate) async fn run(
         glide_cursor::input::ensure_not_confirm_dialog(hwnd)?;
         trace.stage = "key_dispatch";
         glide_cursor::send_hotkey(&key)?;
-        tracing::info!(row,col,planned=digit,key=%key,"Key dispatch returned successfully");
         let mut next = expected;
         next[i] = digit;
         trace.stage = "after_key";
-        let result = settle(
+        let result = settle_structural(
             trace.stage,
             &active,
-            || reader.verify_frame(&board, &reference, &next, None),
+            || {
+                reader.verify_live_frame(
+                    &board,
+                    &reference,
+                    &next,
+                    &expected_glyphs,
+                    None,
+                    Some((i, digit)),
+                )
+            },
             Duration::from_secs(2),
         )
         .await;
         active()?;
-        match &result {
-            Ok(frame) => {
-                tracing::info!(row,col,planned=digit,observed=frame.values[i],selected=?frame.selected.map(cell),"Screen readback")
-            }
-            Err(e) => {
-                tracing::warn!(row,col,digit,reason=%e,"Unverified digit, stopping without replay")
-            }
-        }
         trace.stage = "post_key_feedback";
         page = exec.uia.game_document().await?;
         check_page(&page, &next)?;
-        if let Err(e) = result {
-            trace.stage = "after_key";
-            bail!("Stopped after sending {digit} to r{row}c{col} without replay. {e:#}")
-        }
+        let observed = match result {
+            Ok(frame) => frame,
+            Err(e) => {
+                trace.stage = "after_key";
+                tracing::warn!(row, col, digit, reason = %e, "Unverified digit, stopping without replay");
+                bail!("Stopped after sending {digit} to r{row}c{col} without replay. {e:#}");
+            }
+        };
         expected = next;
-        tracing::info!(row, col, digit, "Verified Killer Sudoku digit");
+        expected_glyphs[i] = observed.glyphs[i];
+        tracing::info!(row, col, digit, "Verified Killer Sudoku digit (font-agnostic)");
         trace.verified += 1;
     }
     trace.stage = "complete";
@@ -1515,6 +1931,44 @@ pub(crate) async fn run(
     Ok(format!(
         "Solved Killer Sudoku locally. Observed {entered} new entries."
     ))
+}
+
+/// Generic settle helper for `StructuralFrame` (mirrors existing `settle` for `Frame`).
+async fn settle_structural(
+    stage: &str,
+    active: &impl Fn() -> Result<()>,
+    mut probe: impl FnMut() -> Result<StructuralFrame>,
+    budget: Duration,
+) -> Result<StructuralFrame> {
+    let start = Instant::now();
+    let mut retries = 0u32;
+    loop {
+        active()?;
+        match probe() {
+            Ok(frame) => {
+                if retries > 0 {
+                    tracing::info!(
+                        stage,
+                        retries,
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "Board settled"
+                    );
+                }
+                return Ok(frame);
+            }
+            Err(e) if start.elapsed() >= budget => {
+                tracing::warn!(stage, retries, reason = %e, "Board verification timed out");
+                return Err(e);
+            }
+            Err(e) => {
+                if retries == 0 {
+                    tracing::info!(stage, reason = %e, "Retrying observation only");
+                }
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2070,5 +2524,176 @@ mod tests {
             ..Default::default()
         }];
         assert!(check_feedback(&page, rect, &[0; 81], &[]).is_err());
+    }
+
+    /// Helper: draws a stylized 7-segment non-Inter digit (thick boxy strokes
+    /// that fail Inter's <= 63 template threshold) into a cell of `lum`.
+    fn draw_boxy_digit(
+        lum: &mut [i32],
+        w: usize,
+        cell: usize,
+        r: usize,
+        c: usize,
+        d: u8,
+        ink: i32,
+    ) {
+        // 7-segment bits: top, tl, tr, mid, bl, br, bot
+        const SEGS: [u8; 10] = [
+            0,
+            0b0100100, // 1
+            0b1011101, // 2
+            0b1011011, // 3
+            0b0111010, // 4
+            0b1101011, // 5
+            0b1101111, // 6
+            0b1010010, // 7
+            0b1111111, // 8
+            0b1111011, // 9
+        ];
+        let s = SEGS[d as usize];
+        let x0 = c * cell + cell * 28 / 100;
+        let x1 = c * cell + cell * 72 / 100;
+        let y0 = r * cell + cell * 22 / 100;
+        let ym = r * cell + cell * 50 / 100;
+        let y1 = r * cell + cell * 78 / 100;
+        let hbar = |lum: &mut [i32], y: usize| {
+            for dy in 0..3 {
+                for x in x0..=x1 {
+                    lum[(y + dy) * w + x] = ink;
+                }
+            }
+        };
+        let vbar = |lum: &mut [i32], x: usize, ya: usize, yb: usize| {
+            for y in ya..=yb {
+                for dx in 0..3 {
+                    lum[y * w + x + dx] = ink;
+                }
+            }
+        };
+        if s & 0b1000000 != 0 { hbar(lum, y0); }
+        if s & 0b0100000 != 0 { vbar(lum, x0, y0, ym); }
+        if s & 0b0010000 != 0 { vbar(lum, x1 - 2, y0, ym); }
+        if s & 0b0001000 != 0 { hbar(lum, ym - 1); }
+        if s & 0b0000100 != 0 { vbar(lum, x0, ym, y1); }
+        if s & 0b0000010 != 0 { vbar(lum, x1 - 2, ym, y1); }
+        if s & 0b0000001 != 0 { hbar(lum, y1 - 2); }
+    }
+
+    #[test]
+    fn non_inter_font_seeds_from_transcription_and_verifies_playback() {
+        let cell = 48usize;
+        let w = cell * 9;
+        let rect = Rect { left: 0, top: 0, right: w as i32, bottom: w as i32 };
+        let mut lum = vec![248i32; w * w];
+        draw_boxy_digit(&mut lum, w, cell, 0, 0, 5, 30);
+        draw_boxy_digit(&mut lum, w, cell, 7, 6, 2, 30); // r8c7!
+
+        let mut reader = Reader::default();
+        let (occ, glyphs, stats) = reader.extract_structural(&lum, w, rect).unwrap();
+        let reference = StructuralFrame {
+            occupied: occ,
+            glyphs,
+            stats,
+            anchors: vec![],
+            selected: None,
+        };
+        let mut imported = [0u8; 81];
+        imported[0] = 5;
+        imported[7 * 9 + 6] = 2;
+
+        // Seed board-local exemplars from cloud transcription (no Inter needed!)
+        reader.reconcile_and_seed_exemplars(&reference, &imported).unwrap();
+
+        // Now render another '2' in r1c2 and verify ExemplarBank recognizes it cleanly
+        draw_boxy_digit(&mut lum, w, cell, 0, 1, 2, 30);
+        let (_, glyphs2, _) = reader.extract_structural(&lum, w, rect).unwrap();
+        reader
+            .exemplars
+            .verify_and_learn(2, glyphs2[1].unwrap().masks, "r1c2")
+            .unwrap();
+        // Calling read_values() now also succeeds via board-local exemplars!
+        let read_back = reader.read_values(&lum, w, rect).unwrap();
+        assert_eq!((read_back[0], read_back[1], read_back[69]), (5, 2, 2));
+    }
+
+    #[test]
+    fn exemplar_bank_rejects_wrong_digit_and_inconsistent_givens() {
+        let cell = 48usize;
+        let w = cell * 9;
+        let rect = Rect { left: 0, top: 0, right: w as i32, bottom: w as i32 };
+        let mut lum = vec![248i32; w * w];
+        draw_boxy_digit(&mut lum, w, cell, 0, 0, 5, 30);
+        draw_boxy_digit(&mut lum, w, cell, 0, 1, 2, 30);
+
+        let mut reader = Reader::default();
+        let (occ, glyphs, stats) = reader.extract_structural(&lum, w, rect).unwrap();
+        let reference = StructuralFrame {
+            occupied: occ,
+            glyphs,
+            stats,
+            anchors: vec![],
+            selected: None,
+        };
+
+        // If cloud misreads both cells as '5' even though r1c2 is '2', reject!
+        let mut bad_import = [0u8; 81];
+        bad_import[0] = 5;
+        bad_import[1] = 5;
+        assert!(reader.reconcile_and_seed_exemplars(&reference, &bad_import).is_err());
+
+        // Seed properly, then verify typing '5' when expecting '2' is rejected!
+        let mut reader2 = Reader::default();
+        let mut good_import = [0u8; 81];
+        good_import[0] = 5;
+        good_import[1] = 2;
+        reader2.reconcile_and_seed_exemplars(&reference, &good_import).unwrap();
+        assert!(
+            reader2
+                .exemplars
+                .verify_and_learn(2, glyphs[0].unwrap().masks, "r1c1")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn adaptive_center_ink_ignores_faint_border_bleed_and_populates_stats() {
+        let w = 32usize;
+        let h = 32usize;
+        let mut ink = vec![0u8; w * h];
+        // High-contrast center digit stroke (contrast 190)
+        for y in 4..28 {
+            for x in 14..18 {
+                ink[y * w + x] = 190;
+            }
+        }
+        // Faint contrast-28 border/highlight bleed touching the digit on the left
+        for y in 0..h {
+            for x in 0..14 {
+                ink[y * w + x] = 28;
+            }
+        }
+        let stats = center_ink_with_stats(&mut ink, w, 240).unwrap();
+        assert_eq!(stats.peak_contrast, 190);
+        assert!(stats.cc_thresh >= 66); // 35% of 190
+        assert_eq!(stats.bbox.0, 14); // left edge NOT corrupted by contrast-28 bleed!
+        assert_eq!(stats.bbox.2, 17);
+    }
+
+    #[test]
+    fn reconcile_rejects_occupancy_mismatch_between_vision_and_pixels() {
+        let reference = StructuralFrame {
+            occupied: [false; 81],
+            glyphs: [None; 81],
+            stats: [None; 81],
+            anchors: vec![],
+            selected: None,
+        };
+        let mut hallucinated = [0u8; 81];
+        hallucinated[69] = 2; // r8c7 claimed by vision, but empty in pixels
+        assert!(
+            Reader::default()
+                .reconcile_and_seed_exemplars(&reference, &hallucinated)
+                .is_err()
+        );
     }
 }
